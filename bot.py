@@ -19,12 +19,9 @@ import threading
 import traceback
 import logging
 import random
-import string
 import urllib.request
 import urllib.error
-import urllib.parse
 import requests
-import hashlib
 import uuid
 import copy
 import shutil
@@ -1726,7 +1723,7 @@ def toggle_remove_cc(user_id):
 
 def is_banned(user_id):
     user = get_user(user_id)
-    return user and user[6] == 1
+    return bool(user) and len(user) > 6 and user[6] == 1
 
 def ban_user(user_id):
     # FIXED: Admin can never be banned
@@ -2208,7 +2205,8 @@ def credit_unmatched_otp():
     primary admin id and shown in the admin panel's OTP breakdown.
     """
     try:
-        admin_id = get_all_admins()[0] if get_all_admins() else ADMIN_ID
+        _admins = get_all_admins()
+        admin_id = _admins[0] if _admins else ADMIN_ID
     except Exception:
         admin_id = ADMIN_ID
     try:
@@ -2251,9 +2249,12 @@ def get_otp_logs_for_number(number, limit=5):
 
 def get_total_otp_count():
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM otp_logs")
-    return c.fetchone()[0] or 0
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM otp_logs")
+        return c.fetchone()[0] or 0
+    finally:
+        conn.close()
 
 def log_traffic(app_name, country):
     """Record one received OTP against its app+country for the Traffic screen.
@@ -2278,16 +2279,27 @@ def log_traffic(app_name, country):
         logger.warning(f"log_traffic failed: {e}")
 
 def _prune_stale_traffic(lock):
+    """Drop counters that stopped updating more than 24h ago.
+
+    traffic_log has no timestamp column in the current schema, so this DELETE
+    used to raise OperationalError on every single incoming OTP and spam the
+    log. Skip the prune when the column is absent instead.
+    """
     try:
         with lock:
             conn = _get_conn()
-            c = conn.cursor()
-            c.execute(
-                "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
-                (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
-            )
-            conn.commit()
-            conn.close()
+            try:
+                c = conn.cursor()
+                cols = {r[1] for r in c.execute("PRAGMA table_info(traffic_log)")}
+                if "timestamp" not in cols:
+                    return
+                c.execute(
+                    "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
+                    (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
     except Exception as e:
         logger.warning(f"_prune_stale_traffic failed: {e}")
 
@@ -2439,9 +2451,12 @@ def get_all_methods_grouped():
 
 def get_referral_count(user_id):
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
-    return c.fetchone()[0] or 0
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
+        return c.fetchone()[0] or 0
+    finally:
+        conn.close()
 
 def get_top_referrers(limit=10):
     conn = sqlite3.connect(DB_PATH)
@@ -2617,9 +2632,7 @@ def notify_admin_withdrawal(user_id, amount, method, details, req_id):
             logger.error(f"Withdrawal notify failed for admin {admin}: {e}")
 
 def create_withdrawal_request(user_id, amount, method, details):
-    with _db_lock:
-        conn = _get_conn()
-        c = conn.cursor()
+    details = details or {}
     req_id = str(uuid.uuid4())[:8]
     status = "pending"
     timestamp = datetime.now().isoformat()
@@ -2631,12 +2644,19 @@ def create_withdrawal_request(user_id, amount, method, details):
         if address:
             extras["address"] = address
         address = json.dumps(extras, ensure_ascii=False)
-    c.execute("""INSERT INTO withdrawal_requests
-        (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
-    conn.commit()
-    conn.close()
+    # The INSERT used to run after the lock had already been released, which
+    # made the lock pointless for the one write that must not interleave.
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("""INSERT INTO withdrawal_requests
+                (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
+            conn.commit()
+        finally:
+            conn.close()
     log_user_activity(user_id, "withdrawal_requested", f"{method} ${amount:.2f}")
     return req_id
 
@@ -3576,7 +3596,7 @@ def live_support_send(message):
     """Forward user's support message to admin(s)."""
     user_id = message.from_user.id
     chat_id = message.chat.id
-    text = message.text.strip() if message.text else ""
+    text = _msg_text(message) if message.text else ""
     clear_state(message)
     logger.info(f"Live support: User {user_id} sending: {text[:50]}")
     if not text:
@@ -3656,7 +3676,7 @@ def admin_msg_user_send(message):
     clear_state(message)
     caption = ""
     if message.text:
-        caption = message.text.strip()
+        caption = _msg_text(message)
     elif message.caption:
         caption = message.caption
     if not caption and not any([message.photo, message.video, message.voice, message.audio, message.document, message.sticker, message.animation]):
@@ -3727,7 +3747,7 @@ def user_reply_admin_start(call):
 @bot.message_handler(func=lambda msg: get_state(msg) == "user_reply_admin_msg" and msg.text and not msg.text.startswith("/"))
 def user_reply_admin_send(message):
     """Send the user's reply to all admins."""
-    text = message.text.strip()
+    text = _msg_text(message)
     clear_state(message)
     if not text:
         bot.reply_to(message, "\u274c Message cannot be empty.", parse_mode="HTML")
@@ -3781,7 +3801,7 @@ def admin_support_reply_send(message):
     try:
         state = get_state(message)
         target_user = state.get("support_reply_to") if state else None
-        text = message.text.strip() if message.text else ""
+        text = _msg_text(message) if message.text else ""
         clear_state(message)
         logger.info(f"Admin reply: Sending to user {target_user}, text: {text[:50]}")
         if not text or not target_user:
@@ -3815,6 +3835,20 @@ _TG_EMOJI_RE = re.compile(r'<tg-emoji emoji-id="\d+">([^<]*)</tg-emoji>')
 def _strip_premium_text(text):
     return _TG_EMOJI_RE.sub(r'\1', text) if isinstance(text, str) else text
 
+# Last-resort plain-text fallback. A first name containing "&" or "<" (very
+# common: "Tunde & Co", "‹Ali›") makes Telegram reject the whole HTML message
+# with "can't parse entities". Retrying the same markup a second time cannot
+# help, so the final attempt drops every tag and unescapes the entities.
+_HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
+
+def _strip_all_html(text):
+    if not isinstance(text, str):
+        return text
+    return html_mod.unescape(_HTML_TAG_RE.sub("", _strip_premium_text(text)))
+
+def _is_not_modified(err):
+    return "message is not modified" in str(err).lower()
+
 def _strip_markup_icons(markup):
     try:
         for row in getattr(markup, "keyboard", []):
@@ -3836,13 +3870,19 @@ def _safe_send_message(chat_id, text, *args, **kwargs):
     try:
         return _orig_send_message(chat_id, _premiumize_arg(text, kwargs), *args, **kwargs)
     except Exception as e:
+        if _is_not_modified(e):
+            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on send_message: {e}")
         cleaned = copy.copy(kwargs)
         if cleaned.get("reply_markup") is not None:
             cleaned["reply_markup"] = _strip_markup_icons(cleaned["reply_markup"])
-        return _orig_send_message(chat_id, _strip_premium_text(text), *args, **cleaned)
+        try:
+            return _orig_send_message(chat_id, _strip_premium_text(text), *args, **cleaned)
+        except Exception:
+            cleaned.pop("parse_mode", None)
+            return _orig_send_message(chat_id, _strip_all_html(text), *args, **cleaned)
 bot.send_message = _safe_send_message
 
 _orig_edit_message_text = bot.edit_message_text
@@ -3850,13 +3890,22 @@ def _safe_edit_message_text(text, chat_id=None, message_id=None, *args, **kwargs
     try:
         return _orig_edit_message_text(_premiumize_arg(text, kwargs), chat_id=chat_id, message_id=message_id, *args, **kwargs)
     except Exception as e:
+        # Pressing the same button twice is normal; Telegram answers 400
+        # "message is not modified". That is not an error worth showing the
+        # user an alert for.
+        if _is_not_modified(e):
+            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on edit_message_text: {e}")
         cleaned = copy.copy(kwargs)
         if cleaned.get("reply_markup") is not None:
             cleaned["reply_markup"] = _strip_markup_icons(cleaned["reply_markup"])
-        return _orig_edit_message_text(_strip_premium_text(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
+        try:
+            return _orig_edit_message_text(_strip_premium_text(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
+        except Exception:
+            cleaned.pop("parse_mode", None)
+            return _orig_edit_message_text(_strip_all_html(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
 bot.edit_message_text = _safe_edit_message_text
 
 # reply_to is used all over the bot but was previously unguarded, so plain
@@ -3867,10 +3916,16 @@ def _safe_reply_to(message, text=None, *args, **kwargs):
     try:
         return _orig_reply_to(message, _premiumize_arg(text, kwargs), *args, **kwargs)
     except Exception as e:
+        if _is_not_modified(e):
+            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on reply_to: {e}")
-        return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
+        try:
+            return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
+        except Exception:
+            kwargs.pop("parse_mode", None)
+            return _orig_reply_to(message, _strip_all_html(text), *args, **kwargs)
 bot.reply_to = _safe_reply_to
 
 # Media senders: captions are passed as a keyword in this codebase, so upgrade
@@ -3928,9 +3983,33 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None):
             logger.warning(f"Failed to send stock update to {uid}: {e}")
 
 # =========================== FORCE SUB CHECK ===========================
-def force_sub_check(user_id):
+_FORCE_SUB_CACHE = {}
+_FORCE_SUB_TTL_OK = 60
+_FORCE_SUB_TTL_FAIL = 10
+
+def force_sub_check(user_id, force=False):
+    """True when *user_id* may use the bot.
+
+    Now that the reply-keyboard filters call this too, every text message
+    would otherwise fire one get_chat_member call per menu entry and hit
+    Telegram's rate limits. Memoise the answer for a short while; pass
+    force=True right after the user presses "Verified".
+    """
     if get_setting('force_sub_enabled') != '1':
         return True
+    now = time.time()
+    if not force:
+        hit = _FORCE_SUB_CACHE.get(user_id)
+        if hit and hit[1] > now:
+            return hit[0]
+    ok = _force_sub_check_uncached(user_id)
+    _FORCE_SUB_CACHE[user_id] = (
+        ok, now + (_FORCE_SUB_TTL_OK if ok else _FORCE_SUB_TTL_FAIL))
+    if len(_FORCE_SUB_CACHE) > 5000:
+        _FORCE_SUB_CACHE.clear()
+    return ok
+
+def _force_sub_check_uncached(user_id):
     channels = get_force_sub_channels(enabled_only=True)
     if not channels:
         return True
@@ -4640,7 +4719,7 @@ class ChoiceSMSForwarder:
                 logger.info(f"Choice SMS: Login OK (redirected to {resp.url[:60]})")
                 return True
             if len(self.session.cookies) > 0:
-                logger.info(f"Choice SMS: Login OK (got cookies)")
+                logger.info("Choice SMS: Login OK (got cookies)")
                 return True
             logger.warning(f"Choice SMS: Login FAILED - final URL: {resp.url[:80]}")
             return False
@@ -6566,8 +6645,8 @@ class SMSPanelForwarder:
         lt = self.login_type  # 'client' or 'agent'
         api_paths = [
             f"/{lt}/res/data_smscdr.php",  # Primary path using login_type
-            f"/client/res/data_smscdr.php",  # Fallback
-            f"/agent/res/data_smscdr.php",   # Fallback
+            "/client/res/data_smscdr.php",  # Fallback
+            "/agent/res/data_smscdr.php",   # Fallback
             "/res/data_smscdr.php",           # Base path
         ]
         # Deduplicate while preserving order
@@ -7058,17 +7137,20 @@ def send_welcome(message):
         if get_setting('maintenance') == '1' and not is_admin(user_id):
             bot.send_message(chat_id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             return
-        if message.text and 'ref_' in message.text:
-            try:
-                ref = int(message.text.split('ref_')[1].split()[0])
-                if ref != user_id:
-                    process_referral(ref, user_id)
-                    bot.send_message(chat_id, f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.", parse_mode="HTML")
-            except:
-                pass
         log_user_activity(user_id, "start", "Started bot")
         add_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
         save_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
+        # Deep link is ref_<user_id>. Register the user first, then record the
+        # referral, so the referred row always exists when the reward is due.
+        if message.text and 'ref_' in message.text:
+            _ref_m = re.search(r'ref_(\d+)', message.text)
+            if _ref_m:
+                ref = int(_ref_m.group(1))
+                if ref != user_id and process_referral(ref, user_id):
+                    try:
+                        bot.send_message(chat_id, f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.", parse_mode="HTML")
+                    except Exception:
+                        pass
         if not force_sub_check(user_id):
             show_force_join(chat_id)
             return
@@ -7099,7 +7181,7 @@ def add_user(user_id, username="", first_name=""):
         for admin in get_all_admins():
             try:
                 newu_msg = (pe('new_badge', '\U0001F195') + " <b>NEW USER JOINED</b>\n"
-                    "\U0001F464 <b>Name:</b> " + disp + "\n"
+                    "\U0001F464 <b>Name:</b> " + html_mod.escape(disp) + "\n"
                     "\U0001F194 <b>ID:</b> <code>" + str(user_id) + "</code>")
                 bot.send_message(admin, newu_msg, parse_mode="HTML")
             except:
@@ -7122,7 +7204,7 @@ def show_main_menu(chat_id, user_id, first_name):
         f"┌─────────────────────┐\n"
         f"│  {pe('star')} <b>MATRIXX PREMIUM</b>  │\n"
         f"└─────────────────────┘\n\n"
-        f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{first_name}</a>!\n\n"
+        f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{html_mod.escape(str(first_name or 'User'))}</a>!\n\n"
         f"{pe('phone')} <b>GET NUMBER</b> — OTP SERVICE\n"
         f"{pe('mail')} <b>TEMP EMAIL</b> — DISPOSABLE INBOX\n"
         f"{pe('stats')} <b>TRAFFIC</b> — LIVE NETWORK\n"
@@ -7133,7 +7215,7 @@ def show_main_menu(chat_id, user_id, first_name):
         f"{pe('people')} <b>REFERRALS</b> — VIEW YOUR REFERRALS\n"
         f"{pe('card')} <b>WITHDRAW</b> — REQUEST WITHDRAWAL\n"
         f"━━━━━━━━━━━━━━━\n"
-        f" {pe('record')} <b>POWERED BY {watermark}</b> {pe('record')}"
+        f" {pe('record')} <b>POWERED BY {html_mod.escape(str(watermark))}</b> {pe('record')}"
     )
     markup = get_main_menu(user_id)
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
@@ -7151,6 +7233,11 @@ def menu_match(label):
                 bot.send_message(m.chat.id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             except:
                 pass
+            return False
+        # /start enforces the join check but the reply-keyboard buttons did
+        # not, so anyone who skipped the channel could still use every screen.
+        if not is_admin(m.from_user.id) and not force_sub_check(m.from_user.id):
+            show_force_join(m.chat.id)
             return False
         return True
     return _match
@@ -7177,7 +7264,7 @@ def show_force_join(chat_id):
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
 def check_sub(call):
-    if force_sub_check(call.from_user.id):
+    if force_sub_check(call.from_user.id, force=True):
         bot.answer_callback_query(call.id, "✅ Verified!", show_alert=True)
         bot.delete_message(call.message.chat.id, call.message.message_id)
         show_main_menu(call.message.chat.id, call.from_user.id, call.from_user.first_name)
@@ -7205,7 +7292,7 @@ def temp_email_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("awaiting") == "temail_username" and msg.text)
 def temp_email_username_handler(message):
-    username = message.text.strip().lower()
+    username = _msg_text(message).lower()
     chat_id = message.chat.id
     user_id = message.from_user.id
     user_states.pop(chat_id, None)
@@ -7361,6 +7448,7 @@ def show_stock_info(chat_id):
     combos = c.fetchall()
     conn.close()
     total = 0
+    capped = False
     text = f"{pe('chart_up', '📈')} <b>STOCK INFO</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
     for cc, ci, nums_json, app_name in combos:
         try:
@@ -7373,7 +7461,14 @@ def show_stock_info(chat_id):
         name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
         app_disp = html_mod.escape(app_name or "Unknown")
         app_e = app_emoji_html(app_name or "")
-        text += f"{app_e} {app_disp} — {flag_html} {name}: {len(nums)} numbers\n"
+        line = f"{app_e} {app_disp} — {flag_html} {name}: {len(nums)} numbers\n"
+        # Telegram refuses anything over 4096 chars; cap the listing so a big
+        # stock never makes the whole screen fail to render.
+        if len(text) + len(line) <= 3500:
+            text += line
+        elif not capped:
+            text += "… (more entries not shown)\n"
+            capped = True
     text += f"\n{pe('stats', '📊')} <b>Total:</b> {total} numbers"
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Refresh", callback_data="refresh_stock", style="success", icon="refresh"))
@@ -7439,6 +7534,16 @@ def start_withdrawal(chat_id):
 
 # ---- Callbacks ----
 user_states = {}
+
+def _msg_text(message):
+    """message.text with a safe default.
+
+    Step handlers are reached through register_next_step_handler, so a photo,
+    sticker or voice note lands in them with text=None. Returning "" keeps the
+    conversation alive instead of raising AttributeError and dropping the flow
+    without a word to the user.
+    """
+    return (getattr(message, "text", None) or "").strip()
 
 def set_state(key, value):
     user_states[key] = value
@@ -7543,10 +7648,19 @@ class _NavCall:
 
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
-    user_id = call.from_user.id
+    user_id = call.from_user.id if call.from_user else None
+    data = call.data or ""
+    # Inline-mode results and very old callbacks arrive with message=None.
+    # Touching call.message there raised AttributeError outside the try block,
+    # so the spinner was never answered. Just clear it and bail out.
+    if call.message is None:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
-    data = call.data
     try:
         _dispatch_callback(call, data, chat_id, msg_id, user_id)
     except Exception as e:
@@ -7770,13 +7884,17 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         return
 
     if data.startswith("usr_cnt|"):
-        _, app, country_key = data.split("|")
-        fetch_number_logic(chat_id, app, country_key, msg_id)
+        parts = data.split("|")
+        if len(parts) < 3:
+            return
+        fetch_number_logic(chat_id, parts[1], parts[2], msg_id)
         return
 
     if data.startswith("toggle_cc|"):
         parts = data.split("|")
-        _, app, country_key, number = parts
+        if len(parts) < 4:
+            return
+        _, app, country_key, number = parts[0], parts[1], parts[2], parts[3]
         new_state = toggle_remove_cc(user_id)
         if new_state:
             bot.answer_callback_query(call.id, "CC ON — prefix removed from ALL numbers", show_alert=False)
@@ -7790,8 +7908,10 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         return
 
     if data.startswith("chg_local|"):
-        _, app, country_key = data.split("|")
-        fetch_number_logic(chat_id, app, country_key, msg_id)
+        parts = data.split("|")
+        if len(parts) < 3:
+            return
+        fetch_number_logic(chat_id, parts[1], parts[2], msg_id)
         return
 
     if is_admin(user_id):
@@ -7875,7 +7995,7 @@ def _show_number_display(chat_id, message_id, number, country_key, app_name, ext
         for n in extra_numbers:
             shown = _strip_cc(n, country_key) if remove_cc else f"+{n}"
             lines.append(f"\u2022 <code>{shown}</code>")
-        msg_text += f"\n\n📋 <b>All Assigned Numbers:</b>\n" + "\n".join(lines)
+        msg_text += "\n\n📋 <b>All Assigned Numbers:</b>\n" + "\n".join(lines)
 
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("View OTP", url="https://t.me/AnonmatrixxOtp", style="primary", icon="eye"))
@@ -7915,7 +8035,10 @@ def _check_rate_limit(user_id):
         if r:
             try:
                 last = datetime.fromisoformat(r[0])
-                elapsed = (datetime.now() - last).total_seconds()
+                # user_activity.timestamp is written by SQLite as UTC;
+                # comparing it against local time broke the cooldown on
+                # any server not running in UTC.
+                elapsed = (datetime.utcnow() - last).total_seconds()
                 if elapsed < cooldown_s:
                     return "\u23F3 Cooldown active: wait " + str(int(cooldown_s - elapsed)) + "s."
             except Exception:
@@ -8006,7 +8129,7 @@ def process_2fa_code(message):
     except ImportError:
         bot.send_message(message.chat.id, "❌ 2FA module not installed. Run: pip install pyotp", parse_mode="HTML")
         return
-    secret_key = re.sub(r'[^A-Z2-7=]', '', message.text.upper())
+    secret_key = re.sub(r'[^A-Z2-7=]', '', _msg_text(message).upper())
     if len(secret_key) < 8:
         bot.send_message(message.chat.id, "❌ Invalid key. Send again or /cancel.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_2fa_code)
@@ -8028,7 +8151,7 @@ def process_2fa_code(message):
 
 def process_opay_phone(message):
     st = user_states.get(message.chat.id, {})
-    phone = message.text.strip()
+    phone = _msg_text(message)
     if not re.match(r'^[789]\d{9}$', phone):
         bot.reply_to(message, "❌ Invalid phone. Must be 10 digits starting with 7,8,9.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_phone)
@@ -8039,7 +8162,7 @@ def process_opay_phone(message):
 
 def process_opay_name(message):
     st = user_states.get(message.chat.id, {})
-    name = message.text.strip()
+    name = _msg_text(message)
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_name)
@@ -8052,9 +8175,24 @@ def process_opay_name(message):
 
 def check_withdrawal_amount(user_id, amount):
     user = get_user(user_id)
-    balance = user[10] if user and len(user) > 10 else 0.0
-    if amount > balance:
-        return f"❌ Insufficient balance. You have ${balance}."
+    balance = (user[10] if user and len(user) > 10 else 0.0) or 0.0
+    # Requests already waiting for approval reserve part of the balance,
+    # otherwise the same money can be queued up several times over.
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(SUM(amount), 0) FROM withdrawal_requests "
+                  "WHERE user_id=? AND status='pending'", (user_id,))
+        pending = c.fetchone()[0] or 0.0
+        conn.close()
+    except Exception:
+        pending = 0.0
+    available = balance - pending
+    if amount > available:
+        if pending:
+            return (f"❌ Insufficient balance. You have ${balance:.2f}, "
+                    f"and ${pending:.2f} is already pending approval.")
+        return f"❌ Insufficient balance. You have ${balance:.2f}."
     if amount < get_min_withdrawal():
         return f"❌ Minimum withdrawal is ${get_min_withdrawal():.2f}."
     if amount > get_max_withdrawal():
@@ -8064,7 +8202,7 @@ def check_withdrawal_amount(user_id, amount):
 def process_opay_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(message.text.strip())
+        amount = float(_msg_text(message))
         if amount <= 0:
             raise ValueError
     except:
@@ -8075,6 +8213,9 @@ def process_opay_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
+        # Keep the wizard alive: without re-registering the next step the
+        # conversation silently ended whenever min/max limits were hit.
+        bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "opay", {
@@ -8087,7 +8228,7 @@ def process_opay_amount(message):
 
 def process_usdt_address(message):
     st = user_states.get(message.chat.id, {})
-    address = message.text.strip()
+    address = _msg_text(message)
     if not re.match(r'^0x[a-fA-F0-9]{40}$', address):
         bot.reply_to(message, "❌ Invalid BEP20 address.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_address)
@@ -8099,7 +8240,7 @@ def process_usdt_address(message):
 def process_usdt_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(message.text.strip())
+        amount = float(_msg_text(message))
         if amount <= 0:
             raise ValueError
     except:
@@ -8110,6 +8251,9 @@ def process_usdt_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
+        # Keep the wizard alive: without re-registering the next step the
+        # conversation silently ended whenever min/max limits were hit.
+        bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_amount)
         return
     address = user_states.get(user_id, {}).get("withdraw_address", "")
     wd_details = {"address": address}
@@ -8120,7 +8264,7 @@ def process_usdt_amount(message):
 
 def process_upi_id(message):
     st = user_states.get(message.chat.id, {})
-    upi = message.text.strip()
+    upi = _msg_text(message)
     if '@' not in upi:
         bot.reply_to(message, "❌ Invalid UPI ID.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_id)
@@ -8131,7 +8275,7 @@ def process_upi_id(message):
 
 def process_upi_name(message):
     st = user_states.get(message.chat.id, {})
-    name = message.text.strip()
+    name = _msg_text(message)
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_name)
@@ -8145,7 +8289,7 @@ def process_upi_name(message):
 def process_upi_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(message.text.strip())
+        amount = float(_msg_text(message))
         if amount <= 0:
             raise ValueError
     except:
@@ -8156,6 +8300,9 @@ def process_upi_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
+        # Keep the wizard alive: without re-registering the next step the
+        # conversation silently ended whenever min/max limits were hit.
+        bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "upi", {
@@ -8168,18 +8315,18 @@ def process_upi_amount(message):
 
 def process_others_country(message):
     st = user_states.get(message.chat.id, {})
-    raw = message.text.strip()
+    raw = _msg_text(message)
     currency = raw.upper() if re.match(r'^[A-Z]{3}$', raw) else None
     if not currency:
         country_map = {"india": "INR", "united states": "USD", "united kingdom": "GBP", "nigeria": "NGN", "europe": "EUR"}
         currency = country_map.get(raw.lower(), "USD")
     set_state(message.chat.id, {"others_currency": currency})
-    bot.reply_to(message, "🌍 Currency: {currency}\n\n📝 Send the account holder's full name:", parse_mode="HTML")
+    bot.reply_to(message, f"🌍 Currency: {currency}\n\n📝 Send the account holder's full name:", parse_mode="HTML")
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
 
 def process_others_holder(message):
     st = user_states.get(message.chat.id, {})
-    name = message.text.strip()
+    name = _msg_text(message)
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
@@ -8192,7 +8339,7 @@ def process_others_holder(message):
 
 def process_others_account(message):
     st = user_states.get(message.chat.id, {})
-    acc = message.text.strip()
+    acc = _msg_text(message)
     if len(acc) < 4:
         bot.reply_to(message, "❌ Account number too short.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_account)
@@ -8205,7 +8352,7 @@ def process_others_account(message):
 
 def process_others_bank(message):
     st = user_states.get(message.chat.id, {})
-    bank = "Not provided" if message.text.lower() == '/skip' else message.text.strip()
+    bank = "Not provided" if _msg_text(message).lower() == '/skip' else _msg_text(message)
     state = user_states.get(message.chat.id, {})
     state["others_bank"] = bank
     user_states[message.chat.id] = state
@@ -8215,7 +8362,7 @@ def process_others_bank(message):
 def process_others_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(message.text.strip())
+        amount = float(_msg_text(message))
         if amount <= 0:
             raise ValueError
     except:
@@ -8226,6 +8373,9 @@ def process_others_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
+        # Keep the wizard alive: without re-registering the next step the
+        # conversation silently ended whenever min/max limits were hit.
+        bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "others", {
@@ -8740,7 +8890,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             except Exception:
                 user_names[uid] = "User"
         text = pe("people", "👥") + f" <b>Users</b> ({total} total)\n"
-        text += f"━━━━━━━━━━━━━━━━━━━━━\n"
+        text += "━━━━━━━━━━━━━━━━━━━━━\n"
         if not users:
             text += "No users yet."
         else:
@@ -8788,7 +8938,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             is_banned = "Yes" if user[6] else "No"
             join_date = str(user[8] or "N/A")
             last_active = str(user[9] or "N/A")
-            balance = user[10] if user[10] is not None else 0.0
+            balance = (user[10] if len(user) > 10 else 0.0) or 0.0
             otp_count = get_otp_count_for_user(uid)
             # HTML-escape all user-provided text
             display_name = html_mod.escape(first_name if first_name else (f"@{username}" if username else str(uid)))
@@ -8797,7 +8947,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # Build user info text (stay under 4096 chars)
             text = (
                 f"{pe('profile', '👤')} <b>User Detail</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
                 f"ID: <code>{uid}</code>\n"
                 f"Name: {display_name}\n"
                 f"Username: {username_display}\n"
@@ -8807,12 +8957,12 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                 f"OTPs: {otp_count} | Banned: {is_banned}\n"
                 f"Joined: {html_mod.escape(join_date)}\n"
                 f"Active: {html_mod.escape(last_active)}\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
             )
             # Activity logs (max 8 to stay within char limit)
             activity = get_user_activity_logs(uid, limit=8)
             if activity:
-                text += f"<b>Recent Activity:</b>\n"
+                text += "<b>Recent Activity:</b>\n"
                 for action, details, ts in activity:
                     action_safe = html_mod.escape(str(action))
                     detail_short = ""
@@ -8833,7 +8983,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # OTP logs (max 5)
             otp_logs = get_user_otp_logs(uid, limit=5)
             if otp_logs:
-                text += f"\n<b>Recent OTPs:</b>\n"
+                text += "\n<b>Recent OTPs:</b>\n"
                 for ts, number, otp_code, service in otp_logs:
                     otp_line = f"  {html_mod.escape(str(ts))} - {html_mod.escape(str(service or 'Unknown'))} - <code>{html_mod.escape(str(otp_code))}</code>\n"
                     if len(text) + len(otp_line) + 100 > 3900:
@@ -9229,7 +9379,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 
         text = (
             f"{pe('archive', '📦')} <b>BACKUP &amp; RESTORE</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
             f"{pe('database', '🗄️')} File: <code>{size_kb:,} KB</code>\n"
             f"{pe('list', '📊')} Tables: <b>{len(counts)}</b>\n"
             f"{pe('stats', '📈')} Total rows: <b>{total_rows:,}</b>\n\n"
@@ -9285,7 +9435,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         bot.answer_callback_query(call.id, "Send the .db file")
         bot.edit_message_text(
             f"{pe('archive', '📦')} <b>RESTORE DATABASE</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
             f"{pe('warning', '⚠️')} This <b>overwrites all current data</b>.\n"
             f"A rollback copy is saved automatically first.\n\n"
             f"Send a <code>.db</code> / <code>.sqlite</code> file now.",
@@ -10058,12 +10208,12 @@ def _finish_combo_save(update, cc, lines, app, price):
 def combo_price_handler(message):
     """FIXED: Admin sets price per OTP for the uploaded combo."""
     state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
+    if message.text and _msg_text(message) == "/cancel":
         clear_state(message)
         bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
         return
     try:
-        price = float(message.text.strip().replace("$", ""))
+        price = float(_msg_text(message).replace("$", ""))
         if price < 0:
             raise ValueError
     except ValueError:
@@ -10078,11 +10228,11 @@ def combo_price_handler(message):
 def combo_custom_app_handler(message):
     """FIXED: Custom app name typed by admin, saved with fire premium emoji."""
     state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
+    if message.text and _msg_text(message) == "/cancel":
         clear_state(message)
         bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
         return
-    app = message.text.strip()[:32]
+    app = _msg_text(message)[:32]
     if not app:
         bot.reply_to(message, f"{pe('cross', '❌')} App name cannot be empty. Try again:", parse_mode="HTML")
         return
@@ -10134,11 +10284,11 @@ def quick_panel_user_handler(message):
     if not is_admin(message.from_user.id):
         return
     st = user_states.get(message.chat.id, {})
-    if message.text and message.text.strip() == "/cancel":
+    if message.text and _msg_text(message) == "/cancel":
         clear_state(message)
         show_admin_panel(message.chat.id)
         return
-    username = message.text.strip()
+    username = _msg_text(message)
     if st.get("quick_panel_api") == "1":
         # API panels (Dream SMS): token = username, no password; validate live and save
         panel_name = st.get("quick_panel_name", "Unknown")
@@ -10230,11 +10380,11 @@ def quick_panel_pass_handler(message):
     if not is_admin(message.from_user.id):
         return
     st = user_states.get(message.chat.id, {})
-    if message.text and message.text.strip() == "/cancel":
+    if message.text and _msg_text(message) == "/cancel":
         clear_state(message)
         show_admin_panel(message.chat.id)
         return
-    password = message.text.strip()
+    password = _msg_text(message)
     panel_name = st.get("quick_panel_name", "Unknown")
     panel_url = st.get("quick_panel_url", "")
     panel_type = st.get("quick_panel_type", "agent")
@@ -10321,27 +10471,27 @@ def quick_panel_pass_handler(message):
 # ---- Choice SMS admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_panel_url" and is_admin(msg.from_user.id))
 def set_choice_panel_handler(message):
-    url = message.text.strip().rstrip('/')
+    url = _msg_text(message).rstrip('/')
     set_setting('choice_panel_url', url)
     bot.reply_to(message, f"✅ Panel URL set to: {url}", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_username" and is_admin(msg.from_user.id))
 def set_choice_user_handler(message):
-    set_setting('choice_username', message.text.strip())
+    set_setting('choice_username', _msg_text(message))
     bot.reply_to(message, "✅ Username set.", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_password" and is_admin(msg.from_user.id))
 def set_choice_pass_handler(message):
-    set_setting('choice_password', message.text.strip())
+    set_setting('choice_password', _msg_text(message))
     bot.reply_to(message, "✅ Password set.", parse_mode="HTML")
     clear_state(message)
 
 # ---- Other admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_nums_country" and is_admin(msg.from_user.id))
 def add_nums_country_handler(message):
-    cc = message.text.strip()
+    cc = _msg_text(message)
     if cc not in COUNTRY_CODES:
         bot.reply_to(message, "❌ Invalid country code.", parse_mode="HTML")
         return
@@ -10352,7 +10502,7 @@ def add_nums_country_handler(message):
 def add_nums_numbers_handler(message):
     parts = get_state(message).split("|")
     cc = parts[1]
-    raw = message.text.strip()
+    raw = _msg_text(message)
     nums = []
     for n in re.split(r'[\n,]+', raw):
         n_clean = re.sub(r'\D', '', n.strip())
@@ -10373,7 +10523,7 @@ def add_nums_numbers_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_traffic_rate" and is_admin(msg.from_user.id))
 def add_traffic_rate_handler(message):
     """Format: app|country|rate%  e.g.  1xBet|NG|15  — rate applies to OTP payout."""
-    raw = message.text.strip()
+    raw = _msg_text(message)
     clear_state(message)
     parts = [p.strip() for p in raw.split("|")]
     if len(parts) != 3:
@@ -10417,7 +10567,7 @@ def get_traffic_rate(app_name, country):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_otp_group" and is_admin(msg.from_user.id))
 def add_otp_group_handler(message):
-    gid = message.text.strip()
+    gid = _msg_text(message)
     if not gid.startswith("-"):
         gid = "-" + gid.lstrip("-")
     groups = json.loads(get_setting('otp_groups') or '[]')
@@ -10432,7 +10582,7 @@ def add_otp_group_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "ban_user" and is_admin(msg.from_user.id))
 def ban_user_handler(message):
     try:
-        uid = int(message.text.strip())
+        uid = int(_msg_text(message))
         ban_user(uid)
         bot.reply_to(message, f"✅ User {uid} banned.", parse_mode="HTML")
     except:
@@ -10442,7 +10592,7 @@ def ban_user_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "unban_user" and is_admin(msg.from_user.id))
 def unban_user_handler(message):
     try:
-        uid = int(message.text.strip())
+        uid = int(_msg_text(message))
         unban_user(uid)
         bot.reply_to(message, f"✅ User {uid} unbanned.", parse_mode="HTML")
     except:
@@ -10454,7 +10604,7 @@ def admin_quick_add_bal_handler(message):
     """Quick add balance from user detail view."""
     try:
         uid = int(get_state(message).split("|")[1])
-        amt = float(message.text.strip())
+        amt = float(_msg_text(message))
         user = get_user(uid)
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
@@ -10478,13 +10628,13 @@ def admin_quick_deduct_handler(message):
     """Quick deduct balance from user detail view."""
     try:
         uid = int(get_state(message).split("|")[1])
-        amt = float(message.text.strip())
+        amt = float(_msg_text(message))
         user = get_user(uid)
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             clear_state(message)
             return
-        current = user[10] if user[10] is not None else 0.0
+        current = (user[10] if len(user) > 10 else 0.0) or 0.0
         if amt > current:
             bot.reply_to(message, f"❌ User has only ${current:.2f}.", parse_mode="HTML")
             clear_state(message)
@@ -10504,7 +10654,7 @@ def admin_quick_deduct_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_balance" and is_admin(msg.from_user.id))
 def add_balance_handler(message):
-    parts = message.text.strip().split()
+    parts = _msg_text(message).split()
     if len(parts) != 2:
         bot.reply_to(message, "❌ Use: user_id amount", parse_mode="HTML")
         return
@@ -10528,7 +10678,7 @@ def add_balance_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "deduct_balance" and is_admin(msg.from_user.id))
 def deduct_balance_handler(message):
-    parts = message.text.strip().split()
+    parts = _msg_text(message).split()
     if len(parts) != 2:
         bot.reply_to(message, "❌ Use: user_id amount", parse_mode="HTML")
         return
@@ -10582,7 +10732,7 @@ def set_any_setting_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_botlink" and is_admin(msg.from_user.id))
 def set_botlink_handler(message):
-    link = message.text.strip()
+    link = _msg_text(message)
     set_setting('bot_link', link)
     bot.reply_to(message, f"✅ Bot link set to: {link}", parse_mode="HTML")
     clear_state(message)
@@ -10591,7 +10741,7 @@ def set_botlink_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_cooldown" and is_admin(msg.from_user.id))
 def set_cooldown_handler(message):
     try:
-        val = int(message.text.strip())
+        val = int(_msg_text(message))
         set_setting('cooldown', str(val))
         bot.reply_to(message, f"✅ Cooldown set to {val}s.", parse_mode="HTML")
     except:
@@ -10601,7 +10751,7 @@ def set_cooldown_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_num_req" and is_admin(msg.from_user.id))
 def set_num_req_handler(message):
     try:
-        val = int(message.text.strip())
+        val = int(_msg_text(message))
         set_setting('num_per_request', str(val))
         bot.reply_to(message, f"✅ Num per request set to {val}.", parse_mode="HTML")
     except:
@@ -10612,7 +10762,7 @@ def set_num_req_handler(message):
 def set_otp_price_handler(message):
     """FIXED: Admin adjusts the global price per OTP."""
     try:
-        val = float(message.text.strip().replace("$", ""))
+        val = float(_msg_text(message).replace("$", ""))
         if val < 0:
             raise ValueError
         set_setting('otp_price', str(val))
@@ -10623,21 +10773,21 @@ def set_otp_price_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_support" and is_admin(msg.from_user.id))
 def set_support_handler(message):
-    link = message.text.strip()
+    link = _msg_text(message)
     set_setting('support_link', link)
-    bot.reply_to(message, f"✅ Support link updated.", parse_mode="HTML")
+    bot.reply_to(message, "✅ Support link updated.", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_watermark" and is_admin(msg.from_user.id))
 def set_watermark_handler(message):
-    text = message.text.strip()
+    text = _msg_text(message)
     set_setting('watermark', text)
     bot.reply_to(message, f"✅ Watermark set to: {text}", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_force_channel" and is_admin(msg.from_user.id))
 def add_force_channel_handler(message):
-    url = message.text.strip()
+    url = _msg_text(message)
     if not url.startswith("https://t.me/") and not url.startswith("@"):
         bot.reply_to(message, "❌ Invalid URL.", parse_mode="HTML")
         return
@@ -10669,7 +10819,7 @@ def broadcast_handler(message):
     if message.caption:
         caption = "\U0001F4E2 <b>" + html_mod.escape(message.caption) + "</b>"
     if message.text:
-        caption = "\U0001F4E2 <b>" + html_mod.escape(message.text.strip()) + "</b>"
+        caption = "\U0001F4E2 <b>" + html_mod.escape(_msg_text(message)) + "</b>"
 
     def _send_media(uid, send_fn, *args, **kwargs):
         """Send media; only pass caption/parse_mode when a caption exists."""
@@ -10864,7 +11014,7 @@ def sms_panel_ws_url_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "url" and is_admin(msg.from_user.id))
 def sms_panel_url_handler(message):
-    url = message.text.strip().rstrip("/")
+    url = _msg_text(message).rstrip("/")
     state = get_state(message)
     state["panel_url"] = url
     state["add_sms_panel_step"] = "type"
@@ -10893,7 +11043,7 @@ def sms_panel_token_handler(message):
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "username" and is_admin(msg.from_user.id))
 def sms_panel_username_handler(message):
     state = get_state(message)
-    state["panel_username"] = message.text.strip()
+    state["panel_username"] = _msg_text(message)
     state["add_sms_panel_step"] = "password"
     set_state(message.chat.id, state)
     if state.get("login_type") == "api":
@@ -10913,7 +11063,7 @@ def sms_panel_password_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_new_admin" and is_admin(msg.from_user.id))
 def add_admin_handler(message):
     try:
-        uid = int(message.text.strip())
+        uid = int(_msg_text(message))
         if uid == message.from_user.id:
             bot.reply_to(message, "❌ You are already an admin.", parse_mode="HTML")
             clear_state(message)
@@ -10988,7 +11138,7 @@ def get_user_otp_logs(user_id, limit=10):
 @bot.message_handler(func=lambda msg: msg.text and msg.text.strip().lower().startswith('/checkuser') and is_admin(msg.from_user.id))
 def checkuser_handler(message):
     """Admin command: /checkuser <user_id> — shows balance and OTP count."""
-    parts = message.text.strip().split()
+    parts = _msg_text(message).split()
     if len(parts) < 2:
         bot.reply_to(message, "❌ Usage: /checkuser <user_id>", parse_mode="HTML")
         return
@@ -11011,7 +11161,7 @@ def checkuser_handler(message):
     country_code = user[4] or "N/A"
     assigned_number = user[5] or "None"
     is_banned = "Yes" if user[6] else "No"
-    balance = user[10] if user[10] is not None else 0.0
+    balance = (user[10] if len(user) > 10 else 0.0) or 0.0
     otp_count = get_otp_count_for_user(uid)
 
     display_name = first_name if first_name else (f"@{username}" if username else str(uid))
@@ -11041,6 +11191,7 @@ def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg="
     admins = get_all_admins()
     if not admins:
         return
+    otp = otp or ""
     otp_display = otp
     if len(otp) == 6 and '-' not in otp:
         otp_display = f"{otp[:3]}-{otp[3:]}"
