@@ -19,12 +19,7 @@ import threading
 import traceback
 import logging
 import random
-import string
-import urllib.request
-import urllib.error
-import urllib.parse
 import requests
-import hashlib
 import uuid
 import copy
 import shutil
@@ -1572,11 +1567,12 @@ def is_otp_seen(hash_val):
         return False
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("SELECT 1 FROM seen_otps WHERE hash=?", (str(hash_val),))
-        row = c.fetchone()
-        conn.close()
-        return row is not None
+        try:
+            c = conn.cursor()
+            c.execute("SELECT 1 FROM seen_otps WHERE hash=?", (str(hash_val),))
+            return c.fetchone() is not None
+        finally:
+            conn.close()
 
 def mark_otp_seen(hash_val):
     """Mark an OTP hash as processed (insert with current timestamp)."""
@@ -1584,20 +1580,24 @@ def mark_otp_seen(hash_val):
         return
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO seen_otps (hash, timestamp) VALUES (?, datetime('now'))", (str(hash_val),))
-        conn.commit()
-        conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("INSERT OR IGNORE INTO seen_otps (hash, timestamp) VALUES (?, datetime('now'))", (str(hash_val),))
+            conn.commit()
+        finally:
+            conn.close()
 
 def cleanup_old_seen_otps(days=7):
     """Remove seen_otps entries older than N days to keep table small."""
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("DELETE FROM seen_otps WHERE timestamp < datetime('now', ?)", (f'-{days} days',))
-        deleted = c.rowcount
-        conn.commit()
-        conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("DELETE FROM seen_otps WHERE timestamp < datetime('now', ?)", (f'-{days} days',))
+            deleted = c.rowcount
+            conn.commit()
+        finally:
+            conn.close()
     if deleted > 0:
         logger.info(f"Cleaned up {deleted} old seen_otps entries (older than {days} days)")
 
@@ -1605,11 +1605,12 @@ def seen_otps_count():
     """Return total number of seen OTP hashes."""
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM seen_otps")
-        count = c.fetchone()[0] or 0
-        conn.close()
-        return count
+        try:
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) FROM seen_otps")
+            return c.fetchone()[0] or 0
+        finally:
+            conn.close()
 
 # =========================== HELPER FUNCTIONS ===========================
 def get_setting(key):
@@ -1855,31 +1856,33 @@ def get_user_display(user_id):
 def save_user(user_id, username="", first_name="", last_name="", country_code=None, assigned_number=None, private_combo_country=None, balance=None):
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        existing = get_user(user_id)
-        if existing:
-            username = username if username else (existing[1] or "")
-            first_name = first_name if first_name else (existing[2] or "")
-            last_name = last_name if last_name else (existing[3] or "")
-            country_code = country_code if country_code is not None else existing[4]
-            assigned_number = assigned_number if assigned_number is not None else existing[5]
-            private_combo_country = private_combo_country if private_combo_country is not None else existing[7]
-            balance = balance if balance is not None else (existing[10] if len(existing) > 10 else 0.0)
-        else:
-            if country_code is None: country_code = ""
-            if assigned_number is None: assigned_number = ""
-            if private_combo_country is None: private_combo_country = ""
-            if balance is None: balance = 0.0
-        c.execute("""REPLACE INTO users
-            (user_id, username, first_name, last_name, country_code, assigned_number, is_banned, private_combo_country, join_date, last_active, balance, remove_cc)
-            VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT is_banned FROM users WHERE user_id=?), 0), ?,
-                    COALESCE((SELECT join_date FROM users WHERE user_id=?), CURRENT_TIMESTAMP), CURRENT_TIMESTAMP, ?,
-                    COALESCE((SELECT remove_cc FROM users WHERE user_id=?), 0))""",
-            (user_id, username, first_name, last_name, country_code, assigned_number, user_id, private_combo_country, user_id, balance, user_id))
-        conn.commit()
-        conn.close()
-        log_user_activity(user_id, "user_update", "Profile updated")
-        _persist_db()
+        try:
+            c = conn.cursor()
+            existing = get_user(user_id)
+            if existing:
+                username = username if username else (existing[1] or "")
+                first_name = first_name if first_name else (existing[2] or "")
+                last_name = last_name if last_name else (existing[3] or "")
+                country_code = country_code if country_code is not None else existing[4]
+                assigned_number = assigned_number if assigned_number is not None else existing[5]
+                private_combo_country = private_combo_country if private_combo_country is not None else existing[7]
+                balance = balance if balance is not None else (existing[10] if len(existing) > 10 else 0.0)
+            else:
+                if country_code is None: country_code = ""
+                if assigned_number is None: assigned_number = ""
+                if private_combo_country is None: private_combo_country = ""
+                if balance is None: balance = 0.0
+            c.execute("""REPLACE INTO users
+                (user_id, username, first_name, last_name, country_code, assigned_number, is_banned, private_combo_country, join_date, last_active, balance, remove_cc)
+                VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT is_banned FROM users WHERE user_id=?), 0), ?,
+                        COALESCE((SELECT join_date FROM users WHERE user_id=?), CURRENT_TIMESTAMP), CURRENT_TIMESTAMP, ?,
+                        COALESCE((SELECT remove_cc FROM users WHERE user_id=?), 0))""",
+                (user_id, username, first_name, last_name, country_code, assigned_number, user_id, private_combo_country, user_id, balance, user_id))
+            conn.commit()
+        finally:
+            conn.close()
+    log_user_activity(user_id, "user_update", "Profile updated")
+    _persist_db()
 
 def get_remove_cc(user_id):
     conn = sqlite3.connect(DB_PATH)
@@ -1911,10 +1914,12 @@ def ban_user(user_id):
         return False
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("UPDATE users SET is_banned=1, assigned_number=NULL WHERE user_id=?", (user_id,))
-    conn.commit()
-    conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE users SET is_banned=1, assigned_number=NULL WHERE user_id=?", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
     log_user_activity(user_id, "user_banned", "User banned by admin")
     # FIXED: Notify the user they've been banned from the bot
     try:
@@ -1929,11 +1934,14 @@ def ban_user(user_id):
     return True
 
 def unban_user(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (user_id,))
-    conn.commit()
-    conn.close()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
     log_user_activity(user_id, "user_unbanned", "User unbanned by admin")
     # FIXED: Notify the user they've been unbanned
     try:
@@ -2004,22 +2012,29 @@ def get_user_by_number(number):
     return None
 
 def get_app_for_number(number):
-    """Look up which app a phone number is assigned to from combos."""
+    """Look up which app a phone number is assigned to from combos.
+
+    One query for every combo row (the old version re-queried per app name and
+    died on a single malformed numbers cell, silently returning WhatsApp).
+    """
+    target = clean_number(number)
+    if not target:
+        return "WhatsApp"
     try:
         conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("SELECT app_name FROM combos")
-        for row in c.fetchall():
-            app_name = row[0] if row[0] else "WhatsApp"
-            # Check if this number exists in this combo
-            c2 = conn.cursor()
-            c2.execute("SELECT numbers FROM combos WHERE app_name=?", (app_name,))
-            for r in c2.fetchall():
-                nums = json.loads(r[0])
-                if number in [clean_number(n) for n in nums]:
-                    conn.close()
-                    return app_name
-        conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT app_name, numbers FROM combos ORDER BY id DESC")
+            rows = c.fetchall()
+        finally:
+            conn.close()
+        for app_name, nums_json in rows:
+            try:
+                nums = json.loads(nums_json) if nums_json else []
+            except Exception:
+                continue
+            if target in {clean_number(n) for n in nums}:
+                return app_name or "WhatsApp"
     except Exception as e:
         logger.debug(f"get_app_for_number error: {e}")
     return "WhatsApp"
@@ -2507,8 +2522,12 @@ def available_numbers_in_rows(rows):
 
 
 def _folder_callback_key(folder_name):
-    """Pipe-free, 40-char-capped callback token for a folder."""
-    name = str(folder_name or "").strip().replace("|", "/")[:40]
+    """Pipe-free callback token, capped by BYTES so the whole callback_data
+    stays under Telegram's 64-character limit even for non-ASCII names."""
+    name = str(folder_name or "").strip().replace("|", "/")
+    raw = name.encode("utf-8")
+    if len(raw) > 50:
+        name = raw[:50].decode("utf-8", "ignore")
     return f"f:{name}"
 
 
@@ -2517,7 +2536,20 @@ def resolve_stock_scope(key):
     key = str(key or "")
     if key.startswith("f:"):
         name = key[2:].strip()
-        return ("folder", name) if name else None
+        if not name:
+            return None
+        # A legacy name could have been byte-truncated into the callback, so an
+        # exact miss falls back to the longest folder whose name starts with it.
+        if len(name.encode("utf-8")) >= 50 or not name.isascii():
+            try:
+                names = [n for n, _c in get_folder_names()]
+            except Exception:
+                names = []
+            if names and name not in names:
+                cands = [n for n in names if n.startswith(name)]
+                if cands:
+                    name = max(cands, key=len)
+        return ("folder", name)
     if key.startswith("c:"):
         rest = key[2:]
         if "|" not in rest:
@@ -2764,10 +2796,42 @@ def _show_folder_picker(chat_id, msg_id, state):
     lines.append("\u2501" * 13)
     lines.append(f"{pe('archive', chr(0x1F4C2))} <b>Pick a folder</b> \u2014 every country above "
                  f"is stored in it together.")
+    # Every folder must be reachable: an admin with more folders than fit on one
+    # screen could not put a second country into an older folder at all, because
+    # the list used to stop at the 10 newest.
+    FOLDER_PAGE_SIZE = 8
+    folders = get_folder_names()
+    try:
+        page = int(state.get("folder_page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    pages = max(1, (len(folders) + FOLDER_PAGE_SIZE - 1) // FOLDER_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    state["folder_page"] = page
+    window = folders[page * FOLDER_PAGE_SIZE:(page + 1) * FOLDER_PAGE_SIZE]
+    # Buttons carry a window index, not the name: a long or emoji folder name
+    # pushes callback_data past Telegram's 64-byte cap and kills the whole
+    # message with BUTTON_DATA_INVALID.
+    state["folder_options"] = [n for n, _c in window]
+    if not folders:
+        lines.append(f"{pe('warning_yellow', chr(0x26A0))} No folders yet \u2014 tap New Folder.")
+    elif pages > 1:
+        lines.append(f"{pe('list', chr(0x1F4CB))} Page {page + 1}/{pages} \u2014 "
+                     f"{len(folders)} folders")
     markup = types.InlineKeyboardMarkup(row_width=2)
-    for name, cnt in get_folder_names()[:10]:
-        markup.add(ibtn(f"{name} ({cnt})", callback_data=f"combo_folder|{_folder_callback_key(name)[2:]}",
+    for idx, (name, cnt) in enumerate(window):
+        markup.add(ibtn(f"{name} ({cnt})", callback_data=f"combo_folder|i:{idx}",
                         style="primary", icon="file"))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(ibtn("\u25C0 Prev", callback_data=f"combo_folder_page|{page - 1}",
+                            style="primary", icon="back"))
+        if page < pages - 1:
+            nav.append(ibtn(f"Next {page + 2}/{pages}", callback_data=f"combo_folder_page|{page + 1}",
+                            style="success", icon="strelka_right"))
+        if nav:
+            markup.row(*nav)
     markup.add(ibtn("New Folder", callback_data="combo_folder|__new__", style="success", icon="plus"))
     markup.add(ibtn("No Folder", callback_data="combo_folder|__none__", style="primary", icon="back"))
     markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
@@ -2788,6 +2852,18 @@ def combo_folder_selection(call):
     choice = call.data.split("|", 1)[1]
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
+    if choice.startswith("i:"):
+        try:
+            _idx = int(choice[2:])
+        except (TypeError, ValueError):
+            _idx = -1
+        _opts = state.get("folder_options") or []
+        if not (0 <= _idx < len(_opts)):
+            bot.answer_callback_query(call.id, "\u274c Folder list expired \u2014 pick again.",
+                                      show_alert=True)
+            _show_folder_picker(chat_id, msg_id, state)
+            return
+        choice = _opts[_idx]
     if choice == "__new__":
         state["step"] = "folder_name"
         set_state(chat_id, state)
@@ -2806,25 +2882,6 @@ def combo_folder_selection(call):
     set_state(chat_id, state)
     set_state(call.from_user.id, state)
     _show_app_picker(chat_id, msg_id, state)
-
-
-def combo_folder_name_handler(message):
-    """Admin typed a new folder name (registered after `bot` exists)."""
-    state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
-        clear_state(message)
-        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
-        return
-    name = (message.text or "").strip().replace("|", "/")[:40]
-    if not name:
-        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Folder name cannot be empty. Send again:",
-                     parse_mode="HTML")
-        return
-    state["folder_name"] = name
-    state["step"] = "choose_app"
-    set_state(message.chat.id, state)
-    set_state(message.from_user.id, state)
-    _show_app_picker(message.chat.id, None, state)
 
 
 def delete_folder(folder_name):
@@ -2933,9 +2990,12 @@ def get_otp_logs_for_number(number, limit=5):
 
 def get_total_otp_count():
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM otp_logs")
-    return c.fetchone()[0] or 0
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM otp_logs")
+        return c.fetchone()[0] or 0
+    finally:
+        conn.close()
 
 # Rolling window for the Traffic screen: only OTPs received inside the
 # window are shown; anything older ages out on the next insert.
@@ -3100,10 +3160,12 @@ def delete_force_sub_channel(channel_id):
 def toggle_force_sub_channel(channel_id):
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-    c.execute("UPDATE force_sub_channels SET enabled = 1 - enabled WHERE id=?", (channel_id,))
-    conn.commit()
-    conn.close()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE force_sub_channels SET enabled = 1 - enabled WHERE id=?", (channel_id,))
+            conn.commit()
+        finally:
+            conn.close()
 
 def get_methods_by_country(country_code=None):
     conn = sqlite3.connect(DB_PATH)
@@ -3147,18 +3209,22 @@ def get_all_methods_grouped():
 
 def get_referral_count(user_id):
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
-    return c.fetchone()[0] or 0
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
+        return c.fetchone()[0] or 0
+    finally:
+        conn.close()
 
 def get_top_referrers(limit=10):
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT referrer_id, COUNT(*) as cnt, SUM(?) as total_reward FROM referrals WHERE reward_claimed=1 GROUP BY referrer_id ORDER BY cnt DESC LIMIT ?",
-              (get_referral_reward(), limit))
-    rows = c.fetchall()
-    conn.close()
-    return rows
+    try:
+        c = conn.cursor()
+        c.execute("SELECT referrer_id, COUNT(*) as cnt, SUM(?) as total_reward FROM referrals WHERE reward_claimed=1 GROUP BY referrer_id ORDER BY cnt DESC LIMIT ?",
+                  (get_referral_reward(), limit))
+        return c.fetchall()
+    finally:
+        conn.close()
 
 def process_referral(referrer_id, referred_id):
     if referrer_id == referred_id:
@@ -3342,26 +3408,30 @@ def notify_admin_withdrawal(user_id, amount, method, details, req_id):
             logger.error(f"Withdrawal notify failed for admin {admin}: {e}")
 
 def create_withdrawal_request(user_id, amount, method, details):
-    with _db_lock:
-        conn = _get_conn()
-        c = conn.cursor()
+    details = details or {}
     req_id = str(uuid.uuid4())[:8]
     status = "pending"
     timestamp = datetime.now().isoformat()
     phone = details.get("phone") or details.get("upi_id") or ""
     full_name = details.get("full_name") or details.get("account_holder") or ""
     address = details.get("address") or ""
-    extras = {k: v for k, v in details.items() if k not in ("phone", "full_name", "address") and v not in (None, "")}
+    extras = {k: v for k, v in details.items()
+              if k not in ("phone", "full_name", "address") and v not in (None, "")}
     if extras:
         if address:
             extras["address"] = address
         address = json.dumps(extras, ensure_ascii=False)
-    c.execute("""INSERT INTO withdrawal_requests
-        (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
-    conn.commit()
-    conn.close()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("""INSERT INTO withdrawal_requests
+                (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
+            conn.commit()
+        finally:
+            conn.close()
     log_user_activity(user_id, "withdrawal_requested", f"{method} ${amount:.2f}")
     return req_id
 
@@ -3769,7 +3839,7 @@ _NAME_TO_ISO = {
     "ESTONIA": "EE", "GEORGIA": "GE", "ARMENIA": "AM", "AZERBAIJAN": "AZ",
     "KAZAKHSTAN": "KZ", "UZBEKISTAN": "UZ", "TURKMENISTAN": "TM",
     "TAJIKISTAN": "TJ", "KYRGYZSTAN": "KG", "MONGOLIA": "MN", "CHINA": "CN",
-    "JAPAN": "JP", "TANZANIA": "TZ", "KAZAKHSTAN": "KZ", "KAZAKHSTAN": "KZ",
+    "JAPAN": "JP", "TANZANIA": "TZ",
     "EUROPE": "EU", "UNKNOWN": "UN",
 }
 
@@ -4289,19 +4359,17 @@ def temp_email_watcher_loop():
                     continue
                 seen = _temail_seen_ids.setdefault(email, set())
                 # Determine the position of last_seen in the newest-first list.
-                # Everything ABOVE that position is new and must be delivered (oldest of the new first).
-                start = 0
+                # Everything ABOVE that position is new and must be delivered
+                # (oldest of the new first). When the id is not on this page
+                # (many new mails, or the provider paged us), the whole page is
+                # treated as new so messages are never silently dropped.
+                start = len(msgs)
                 if last_seen:
                     for idx, m in enumerate(msgs):
                         if str(m.get("id")) == str(last_seen):
-                            start = idx + 1
+                            start = idx
                             break
-                    else:
-                        # last_seen fell off the first page (many new mails) - deliver all on page
-                        start = 0
-                new_msgs = [m for m in msgs[:start] if str(m.get("id")) not in seen] if start > 0 else \
-                           [m for m in msgs if str(m.get("id")) not in seen] if not last_seen else \
-                           [m for m in msgs[:start] if str(m.get("id")) not in seen]
+                new_msgs = [m for m in msgs[:start] if str(m.get("id")) not in seen]
                 if not last_seen:
                     # Fresh address: don't spam history, just remember what's already there
                     for m in msgs:
@@ -4332,7 +4400,7 @@ def temp_email_watcher_loop():
         time.sleep(TEMP_EMAIL_POLL_SECONDS)
 
 def detect_service(message):
-    message_lower = message.lower()
+    message_lower = str(message or "").lower()
     services = {
         "whatsapp": ["whatsapp", "واتساب", "واتس"],
         "facebook": ["facebook", "فيسبوك", "fb"],
@@ -4775,7 +4843,7 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
         callback = f"stock_get|{key}"
         if len(callback.encode()) > 64:
             logger.warning(f"stock callback too long, truncating: {callback!r}")
-            callback = callback[:64]
+            callback = callback.encode()[:64].decode("utf-8", "ignore")
 
         markup = types.InlineKeyboardMarkup()
         markup.add(ibtn("Get Numbers", callback_data=callback, style="success", icon="fire"))
@@ -5677,7 +5745,7 @@ class ChoiceSMSForwarder:
                 logger.info(f"Choice SMS: Login OK (redirected to {resp.url[:60]})")
                 return True
             if len(self.session.cookies) > 0:
-                logger.info(f"Choice SMS: Login OK (got cookies)")
+                logger.info("Choice SMS: Login OK (got cookies)")
                 return True
             logger.warning(f"Choice SMS: Login FAILED - final URL: {resp.url[:80]}")
             return False
@@ -7590,8 +7658,8 @@ class SMSPanelForwarder:
         lt = self.login_type  # 'client' or 'agent'
         api_paths = [
             f"/{lt}/res/data_smscdr.php",  # Primary path using login_type
-            f"/client/res/data_smscdr.php",  # Fallback
-            f"/agent/res/data_smscdr.php",   # Fallback
+            "/client/res/data_smscdr.php",  # Fallback
+            "/agent/res/data_smscdr.php",   # Fallback
             "/res/data_smscdr.php",           # Base path
         ]
         # Deduplicate while preserving order
@@ -8108,7 +8176,7 @@ def add_user(user_id, username="", first_name=""):
         for admin in get_all_admins():
             try:
                 newu_msg = (pe('new_badge', '\U0001F195') + " <b>NEW USER JOINED</b>\n"
-                    "\U0001F464 <b>Name:</b> " + disp + "\n"
+                    "\U0001F464 <b>Name:</b> " + html_mod.escape(str(disp)) + "\n"
                     "\U0001F194 <b>ID:</b> <code>" + str(user_id) + "</code>")
                 bot.send_message(admin, newu_msg, parse_mode="HTML")
             except:
@@ -8127,9 +8195,12 @@ def show_main_menu(chat_id, user_id, first_name):
         bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
         return
     watermark = get_setting('watermark') or "MATRIXX PREMIUM"
+    # Names are user-controlled: an unescaped & or < makes Telegram reject the
+    # whole message ("can't parse entities"), which locked those users out.
+    safe_name = html_mod.escape(str(first_name or "there"))
     text = (
         f"{pe('fire', '\U0001F525')} <b>MATRIXX PREMIUM</b>\n"
-        f"{pe('wave', '\U0001F44B')} Hey, <a href='tg://user?id={user_id}'>{first_name}</a>!\n"
+        f"{pe('wave', '\U0001F44B')} Hey, <a href='tg://user?id={user_id}'>{safe_name}</a>!\n"
         f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
         f"{pe('phone', '\U0001F4F1')} Get Number \u00b7 {pe('stats', '\U0001F4CA')} Traffic \u00b7 {pe('top', '\U0001F451')} Leaderboard\n"
         f"{pe('dollar', '\U0001F4B0')} Balance \u00b7 {pe('card', '\U0001F4B3')} Withdraw \u00b7 {pe('headphones', '\U0001F3A7')} Support\n"
@@ -8180,8 +8251,9 @@ def show_force_join(chat_id):
 def check_sub(call):
     if force_sub_check(call.from_user.id):
         bot.answer_callback_query(call.id, "✅ Verified!", show_alert=True)
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-        show_main_menu(call.message.chat.id, call.from_user.id, call.from_user.first_name)
+        if getattr(call, "message", None) is not None:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+            show_main_menu(call.message.chat.id, call.from_user.id, call.from_user.first_name)
     else:
         bot.answer_callback_query(call.id, "❌ Not subscribed yet!", show_alert=True)
 
@@ -8604,21 +8676,22 @@ def balance_history_command(message):
 
 def show_stock_info(chat_id):
     """Stock overview. Folders first (they can span several countries), then
-    loose single-country combos."""
+    loose single-country combos.
+
+    Read-only by design: this screen never carries a Get Numbers button. Stock
+    is handed out from the 'NEW STOCK ADDED' card only, so STOCK INFO can't be
+    used to farm numbers straight off the overview.
+    """
     combos = get_all_combos()
     folders = get_folder_names()
     total = 0
     text = f"{pe('chart_up', chr(0x1F4C8))} <b>STOCK INFO</b>\n" + "\u2501" * 19 + "\n"
-    markup = types.InlineKeyboardMarkup(row_width=1)
     for name, _cnt in folders:
         info = get_folder_summary(name)
         total += info["total"]
         flags = " ".join(_flag_for(cc) for cc in info["countries"][:5])
         text += (f"{pe('archive', chr(0x1F4C2))} <b>{html_mod.escape(str(name))}</b> "
                  f"\u2014 {info['total']} numbers {flags}\n")
-        markup.add(ibtn(f"{name} ({info['total']})",
-                        callback_data=f"stock_get|{_folder_callback_key(name)}",
-                        style="success", icon="file"))
     for cc, ci, app_name in combos:
         nums = get_combo(cc, ci)
         if not nums:
@@ -8627,10 +8700,10 @@ def show_stock_info(chat_id):
         app_e = app_emoji_html(app_name)
         text += (f"{_flag_for(cc)} {html_mod.escape(str(_country_name(cc)))} "
                  f"({app_e} {html_mod.escape(str(app_name))}): {len(nums)} numbers\n")
-        markup.add(ibtn(f"{_country_name(cc)} ({app_name})",
-                        callback_data=f"stock_get|c:{cc}|{app_name}",
-                        style="primary", icon_id=flag_icon_id(COUNTRY_CODES.get(cc, (cc, "UN"))[1])))
     text += f"\n{pe('stats', chr(0x1F4CA))} <b>Total:</b> {total} numbers"
+    text += (f"\n{pe('pin', chr(0x1F4CC))} <i>Numbers are released from the stock "
+             f"cards \u2014 nothing on this screen hands them out.</i>")
+    markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(ibtn("Refresh", callback_data="refresh_stock", style="success", icon="refresh"))
     markup.add(ibtn("Close", callback_data="close_menu", style="danger", icon="cross"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
@@ -8803,6 +8876,13 @@ class _NavCall:
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
     user_id = call.from_user.id
+    # Inline-query results carry no message; nothing to edit, so answer and drop.
+    if getattr(call, "message", None) is None:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
     data = call.data
@@ -8812,15 +8892,17 @@ def callback_handler(call):
         logger.error(f"Callback error ({data}): {e}", exc_info=True)
         try:
             bot.answer_callback_query(call.id, f"Error: {str(e)[:50]}", show_alert=True)
-        except:
+        except Exception:
             pass
     finally:
+        # Dismiss the loading spinner for handlers that never answer it themselves.
         try:
             bot.answer_callback_query(call.id)
-        except:
+        except Exception:
             pass
 
 def _dispatch_callback(call, data, chat_id, msg_id, user_id):
+    data = data or ""
     # Fixed: maintenance blocks ALL non-admin callbacks
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         # Allow close_menu and check_sub to still work (UI cleanup)
@@ -9060,6 +9142,19 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
     if data.startswith("stock_pick|"):
         _, _skey, _scc = data.split("|", 2)
         show_folder_stock(chat_id, msg_id, _skey, cc_filter=_scc)
+        return
+
+    if data.startswith("combo_folder_page|"):
+        state = _state_for(call)
+        if not state or state.get("step") != "choose_folder":
+            bot.answer_callback_query(call.id, "\u274c No pending upload.", show_alert=True)
+            return
+        try:
+            state["folder_page"] = int(data.split("|", 1)[1])
+        except (TypeError, ValueError):
+            state["folder_page"] = 0
+        set_state(call.message.chat.id, state)
+        _show_folder_picker(call.message.chat.id, call.message.message_id, state)
         return
 
     if data.startswith("combo_folder|"):
@@ -10126,7 +10221,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             except Exception:
                 user_names[uid] = "User"
         text = pe("people", "👥") + f" <b>Users</b> ({total} total)\n"
-        text += f"━━━━━━━━━━━━━━━━━━━━━\n"
+        text += "━━━━━━━━━━━━━━━━━━━━━\n"
         if not users:
             text += "No users yet."
         else:
@@ -10198,7 +10293,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # Activity logs (max 8 to stay within char limit)
             activity = get_user_activity_logs(uid, limit=8)
             if activity:
-                text += f"<b>Recent Activity:</b>\n"
+                text += "<b>Recent Activity:</b>\n"
                 for action, details, ts in activity:
                     action_safe = html_mod.escape(str(action))
                     detail_short = ""
@@ -10219,7 +10314,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # OTP logs (max 5)
             otp_logs = get_user_otp_logs(uid, limit=5)
             if otp_logs:
-                text += f"\n<b>Recent OTPs:</b>\n"
+                text += "\n<b>Recent OTPs:</b>\n"
                 for ts, number, otp_code, service in otp_logs:
                     otp_line = f"  {html_mod.escape(str(ts))} - {html_mod.escape(str(service or 'Unknown'))} - <code>{html_mod.escape(str(otp_code))}</code>\n"
                     if len(text) + len(otp_line) + 100 > 3900:
@@ -11561,6 +11656,11 @@ def combo_folder_name_handler(message):
         bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
         return
     name = (message.text or "").strip().replace("|", "/")[:40]
+    if len(name.encode("utf-8")) > 50:
+        bot.reply_to(message,
+                     f"{pe('cross', chr(0x274C))} That name is too long for the buttons "
+                     f"\u2014 keep it shorter. Send again:", parse_mode="HTML")
+        return
     if not name:
         bot.reply_to(message, f"{pe('cross', chr(0x274C))} Folder name cannot be empty. Send again:",
                      parse_mode="HTML")
@@ -12147,7 +12247,7 @@ def set_otp_price_handler(message):
 def set_support_handler(message):
     link = message.text.strip()
     set_setting('support_link', link)
-    bot.reply_to(message, f"✅ Support link updated.", parse_mode="HTML")
+    bot.reply_to(message, "✅ Support link updated.", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_watermark" and is_admin(msg.from_user.id))
@@ -12532,11 +12632,12 @@ def add_admin_handler(message):
 def get_otp_count_for_user(user_id):
     """Count OTPs where assigned_to matches user_id."""
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM otp_logs WHERE assigned_to=?", (user_id,))
-    count = c.fetchone()[0] or 0
-    conn.close()
-    return count
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM otp_logs WHERE assigned_to=?", (user_id,))
+        return c.fetchone()[0] or 0
+    finally:
+        conn.close()
 
 
 def get_user_activity_logs(user_id, limit=20):
@@ -12562,7 +12663,7 @@ def get_user_otp_logs(user_id, limit=10):
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
         c.execute(
-            "SELECT timestamp, number, otp_code, service FROM otp_logs WHERE assigned_to=? ORDER BY id DESC LIMIT ?",
+            "SELECT timestamp, number, otp, service FROM otp_logs WHERE assigned_to=? ORDER BY id DESC LIMIT ?",
             (user_id, limit)
         )
         rows = c.fetchall()
@@ -12629,9 +12730,9 @@ def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg="
     admins = get_all_admins()
     if not admins:
         return
-    otp_display = otp
-    if len(otp) == 6 and '-' not in otp:
-        otp_display = f"{otp[:3]}-{otp[3:]}"
+    otp_display = str(otp or "")
+    if len(otp_display) == 6 and '-' not in otp_display:
+        otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
     service_upper = html_mod.escape(str(service or "UNKNOWN").upper())
     owner_line = ""
     try:
@@ -12639,7 +12740,7 @@ def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg="
         if len(pd) >= 7:
             mu = get_user_by_number(pd)
             if mu:
-                owner_line = pe('people', '\U0001F465') + " <b>User:</b> " + get_user_display(mu) + "\n"
+                owner_line = pe('people', '\U0001F465') + " <b>User:</b> " + html_mod.escape(get_user_display(mu)) + "\n"
     except Exception:
         pass
     rt_msg = (
