@@ -1426,6 +1426,25 @@ def init_db():
             c.execute("ALTER TABLE combos ADD COLUMN folder_name TEXT")
         if "prefix" not in cols:
             c.execute("ALTER TABLE combos ADD COLUMN prefix TEXT")
+        # One folder holds many .txt files, each with its own display name and
+        # its own uploader/timestamp so the file list can show who and when.
+        for _col, _type in (("file_name", "TEXT"), ("uploaded_by", "INTEGER"),
+                            ("uploaded_at", "TEXT")):
+            if _col not in cols:
+                c.execute(f"ALTER TABLE combos ADD COLUMN {_col} {_type}")
+        # Folders outlive their files: a folder is a named group an admin made,
+        # so it must still be listed after its last .txt was deleted.
+        c.execute('''CREATE TABLE IF NOT EXISTS stock_folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE,
+            created_by INTEGER,
+            created_at TEXT
+        )''')
+        # Legacy folder rows predate file_name: treat each as its own file named
+        # after the folder so the new file list can show and manage them.
+        c.execute("UPDATE combos SET file_name = folder_name "
+                  "WHERE (file_name IS NULL OR TRIM(file_name) = '') "
+                  "AND folder_name IS NOT NULL AND TRIM(folder_name) != ''")
 
         # Add remove_cc column to users if missing
         user_cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
@@ -2138,57 +2157,53 @@ def _cell_holds(cell, number):
 
 def assign_number_to_user(user_id, number):
     """Assign number(s) to a user, APPENDING to any existing assignment (multi-number support).
-    Stores digits-only canonical form so matching against stock works regardless of +/spacing."""
+
+    Creates the user row when it is missing: the UPDATE used to hit zero rows for
+    a brand-new user, so the number was written to number_history (blocking it for
+    everyone forever) without ever reaching that user's assigned_number.
+    Stores digits-only canonical form so matching against stock works regardless of +/spacing.
+    """
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-        c.execute("SELECT assigned_number FROM users WHERE user_id=?", (user_id,))
-        row = c.fetchone()
-        current = _split_assigned(row[0]) if row else []
-        changed = False
-        new_keys = []
-        for num in _split_assigned(number):
-            n_key = _num_key(num)
-            if not n_key:
-                continue
-            # Check if this specific number is held by ANOTHER user (match inside CSV cells too)
-            c.execute("SELECT user_id, assigned_number FROM users WHERE user_id!=? AND assigned_number IS NOT NULL AND assigned_number != ''", (user_id,))
-            conflict = False
-            for other_uid, cell in c.fetchall():
-                if _cell_holds(cell, num):
-                    logger.warning(f"Number {num} already taken by user {other_uid}, rejecting assignment to {user_id}")
-                    conflict = True
-                    break
-            if conflict:
-                conn.close()
-                return False
-            # EVER-ASSIGNED guard: never give a number to a user if it was ever
-            # assigned to a DIFFERENT user before (even if since released/changed)
-            c.execute("SELECT DISTINCT user_id FROM number_history WHERE number=?", (n_key,))
-            for (h_uid,) in c.fetchall():
-                if h_uid != user_id:
-                    logger.warning(f"Number {num} was previously assigned to user {h_uid}, rejecting assignment to {user_id}")
-                    conflict = True
-                    break
-            if conflict:
-                conn.close()
-                return False
-            if n_key not in (_num_key(p) for p in current):
-                current.append(n_key)
-                changed = True
-                new_keys.append(n_key)
-        if not changed:
+        try:
+            c = conn.cursor()
+            c.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            c.execute("SELECT assigned_number FROM users WHERE user_id=?", (user_id,))
+            row = c.fetchone()
+            current = _split_assigned(row[0]) if row else []
+            changed = False
+            new_keys = []
+            for num in _split_assigned(number):
+                n_key = _num_key(num)
+                if not n_key:
+                    continue
+                # Check if this specific number is held by ANOTHER user (match inside CSV cells too)
+                c.execute("SELECT user_id, assigned_number FROM users WHERE user_id!=? AND assigned_number IS NOT NULL AND assigned_number != ''", (user_id,))
+                if any(_cell_holds(cell, num) for _uid, cell in c.fetchall()):
+                    logger.warning(f"Number {num} already taken by another user, rejecting assignment to {user_id}")
+                    return False
+                # EVER-ASSIGNED guard: never give a number to a user if it was ever
+                # assigned to a DIFFERENT user before (even if since released/changed)
+                c.execute("SELECT DISTINCT user_id FROM number_history WHERE number=?", (n_key,))
+                if any(h_uid != user_id for (h_uid,) in c.fetchall()):
+                    logger.warning(f"Number {num} was previously assigned to another user, rejecting assignment to {user_id}")
+                    return False
+                if n_key not in [_num_key(p) for p in current]:
+                    current.append(n_key)
+                    changed = True
+                    new_keys.append(n_key)
+            if not changed:
+                return True
+            c.execute("UPDATE users SET assigned_number=? WHERE user_id=?", (",".join(current), user_id))
+            # Record in the ever-assigned ledger so this number can never go to another user
+            for k in new_keys:
+                c.execute("INSERT INTO number_history (user_id, number) VALUES (?, ?)", (user_id, k))
+            conn.commit()
+        finally:
             conn.close()
-            return True
-        c.execute("UPDATE users SET assigned_number=? WHERE user_id=?", (",".join(current), user_id))
-        # Record in the ever-assigned ledger so this number can never go to another user
-        for k in new_keys:
-            c.execute("INSERT INTO number_history (user_id, number) VALUES (?, ?)", (user_id, k))
-        conn.commit()
-        conn.close()
-        log_user_activity(user_id, "number_assigned", f"Numbers {number} assigned")
-        _persist_db()
-        return True
+    log_user_activity(user_id, "number_assigned", f"Numbers {number} assigned")
+    _persist_db()
+    return True
 
 def _num_key(number):
     """Canonical digit-only key for matching a number across stock/assignments."""
@@ -2335,35 +2350,53 @@ def get_combo(country_code, combo_index=1, user_id=None):
 
 
 def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadcast=False,
-               price_per_otp=None, folder_name=None, prefix=None):
-    """Save combo. If broadcast=True and user_id is None, notify all users & groups.
+               price_per_otp=None, folder_name=None, prefix=None, file_name=None,
+               uploaded_by=None, uploaded_at=None):
+    """Save combo rows. Stock uploads never broadcast numbers.
 
-    *folder_name* groups this row with rows from other countries, so one folder
-    can hold e.g. Nigeria + Ghana + Kenya numbers as a single stock entry.
+    *folder_name* groups this row with rows from other countries and
+    *file_name* is the .txt that carried it, so one folder can hold many files.
+    Number cards used to go out to every user on upload; that is gone — users
+    pull numbers on request through allocate_numbers() instead.
     """
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
+    numbers = list(numbers or [])
+    if not numbers:
+        return
     if user_id:
-        c.execute("REPLACE INTO private_combos (user_id, country_code, numbers) VALUES (?, ?, ?)",
-                  (user_id, country_code, json.dumps(numbers)))
-        conn.commit()
-        conn.close()
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("REPLACE INTO private_combos (user_id, country_code, numbers) "
+                          "VALUES (?, ?, ?)", (user_id, country_code, json.dumps(numbers)))
+                conn.commit()
+            finally:
+                conn.close()
+        _persist_db()
         return
-    else:
-        # Public combo – determine next index
-        c.execute("SELECT MAX(combo_index) FROM combos WHERE country_code=?", (country_code,))
-        max_index = c.fetchone()[0]
-        next_index = 1 if max_index is None else max_index + 1
-        c.execute("INSERT INTO combos (country_code, combo_index, numbers, app_name, price_per_otp, folder_name, prefix) "
-                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  (country_code, next_index, json.dumps(numbers), app_name, price_per_otp,
-                   (folder_name or None), (prefix or detect_prefix(numbers))))
-        conn.commit()
-        conn.close()
-        if broadcast:
-            broadcast_stock_update(country_code, app_name, len(numbers), numbers=numbers,
-                                   price=price_per_otp, folder_name=folder_name)
-        return
+    # Public combo – determine next index. The write happens inside the lock and
+    # the handle is closed in a finally block: a failed INSERT used to leave the
+    # connection open and the next writer hit "database is locked".
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT MAX(combo_index) FROM combos WHERE country_code=?", (country_code,))
+            max_index = c.fetchone()[0]
+            next_index = 1 if max_index is None else max_index + 1
+            c.execute("INSERT INTO combos (country_code, combo_index, numbers, app_name, price_per_otp, "
+                      "folder_name, prefix, file_name, uploaded_by, uploaded_at) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (country_code, next_index, json.dumps(numbers), app_name, price_per_otp,
+                       (folder_name or None), (prefix or detect_prefix(numbers)),
+                       file_name, uploaded_by, uploaded_at))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    # No broadcast here, by design: uploading stock must never push numbers
+    # (or a stock card) at users. Allocation happens when a user asks.
+    return
 
 
 # =========================== STOCK FOLDERS ===========================
@@ -2376,21 +2409,27 @@ COMBO_APPS = ["WhatsApp", "Facebook", "Instagram", "Telegram", "Twitter",
 
 
 def detect_prefix(numbers, min_len=4, max_len=12):
-    """Longest dialling prefix shared by every number (None when too short)."""
-    digits = [re.sub(r'\D', '', str(n or '')) for n in (numbers or [])]
-    digits = [d for d in digits if d]
-    if not digits:
-        return None
-    prefix = digits[0]
-    for d in digits[1:]:
-        i = 0
-        limit = min(len(prefix), len(d))
-        while i < limit and prefix[i] == d[i]:
-            i += 1
-        prefix = prefix[:i]
-        if len(prefix) < min_len:
+    """Dialling prefix shared by *numbers* — the country code, or None.
+
+    Never returns a slice of a phone number: only a registered country code can
+    come back, so a stock / file label can never leak digits of somebody's
+    number (a one-number file used to "detect" that whole number as prefix).
+    """
+    ccs = set()
+    for n in (numbers or []):
+        digits = re.sub(r'\D', '', str(n or ''))
+        if not digits:
+            continue
+        try:
+            cc = detect_country_from_number(digits)
+        except Exception:
+            cc = None
+        if not cc:
             return None
-    return prefix[:max_len] if len(prefix) >= min_len else None
+        ccs.add(str(cc))
+    if len(ccs) != 1:
+        return None
+    return ccs.pop()
 
 
 def _flag_for(cc):
@@ -2757,146 +2796,1033 @@ def _state_for(update):
     return {}
 
 
-def _show_app_picker(chat_id, msg_id, state):
-    """App chooser shown after the folder step (shared by file + manual paths)."""
-    groups = state.get("combo_groups") or {}
-    total = sum(len(v) for v in groups.values()) or len(state.get("combo_numbers") or [])
-    n_countries = len(groups) or 1
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    for app in COMBO_APPS:
-        markup.add(ibtn(app, callback_data=f"combo_app|{app}", style="primary", icon_id=app_icon_id(app)))
-    markup.add(ibtn("Custom App", callback_data="combo_app_custom", style="success", icon="fire"))
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
-    head = (f"{pe('fire', chr(0x1F525))} <b>SELECT APP</b>\n"
-            "\u2501" * 13 + "\n"
-            f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> "
-            f"{html_mod.escape(str(state.get('folder_name') or 'No folder'))}\n"
-            f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total} across {n_countries} countries\n\n"
-            f"{pe('dollar', chr(0x1F4B5))} Next: app, then the price per OTP.")
-    if msg_id:
-        bot.edit_message_text(head, chat_id=chat_id, message_id=msg_id,
-                                parse_mode="HTML", reply_markup=markup)
-    else:
-        bot.send_message(chat_id, head, parse_mode="HTML", reply_markup=markup)
+# ══════════════════════════════════════════════════════════════════════════
+# UPLOAD: FOLDER → .TXT FILE → NUMBERS
+# --------------------------------------------------------------------------
+# A folder is a logical group picked by the admin and it outlives its files:
+# removing the last file leaves the folder standing until it is deleted.
+# A file is ONE .txt upload with its own display name; it may carry a single
+# country or several countries mixed together.
+# Numbers are never broadcast and never pre-assigned at upload time — a user
+# pulls num_per_request of them from stock when they ask for a number.
+# ══════════════════════════════════════════════════════════════════════════
+
+UP_FOLDERS_PER_PAGE = 8
+UP_FILES_PER_PAGE = 5
+UPLOAD_DIR = os.path.join(PERSISTENT_DIR, "uploads")
+
+# Navigation cache for the index-based callbacks: folder/file names are free
+# text (emoji, non-ASCII, 40 chars), so they never travel in callback_data —
+# only their position in the list the admin is currently looking at does.
+_UP_NAV = {}
 
 
-def _show_folder_picker(chat_id, msg_id, state):
-    """Folder chooser — every country in the upload lands in the chosen folder."""
-    groups = state.get("combo_groups") or {}
-    total = sum(len(v) for v in groups.values())
-    lines = [f"{pe('fire', chr(0x1F525))} <b>FILE RECEIVED</b>",
-             "\u2501" * 13,
-             f"{pe('archive', chr(0x1F4C2))} <b>Numbers:</b> {total}",
-             f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {len(groups)}"]
-    for cc, nums in list(groups.items())[:8]:
-        lines.append(f"  {_flag_for(cc)} {html_mod.escape(str(_country_name(cc)))} \u2014 {len(nums)}")
-    if state.get("combo_skipped"):
-        lines.append(f"{pe('warning_yellow', chr(0x26A0))} Skipped (no country match): "
-                     f"{state['combo_skipped']}")
-    lines.append("\u2501" * 13)
-    lines.append(f"{pe('archive', chr(0x1F4C2))} <b>Pick a folder</b> \u2014 every country above "
-                 f"is stored in it together.")
-    # Every folder must be reachable: an admin with more folders than fit on one
-    # screen could not put a second country into an older folder at all, because
-    # the list used to stop at the 10 newest.
-    FOLDER_PAGE_SIZE = 8
-    folders = get_folder_names()
+def _up_read(sql, params=()):
+    """Read-only query against the stock DB; always closes the handle."""
+    conn = sqlite3.connect(DB_PATH)
     try:
-        page = int(state.get("folder_page") or 0)
+        c = conn.cursor()
+        c.execute(sql, params)
+        return c.fetchall()
+    finally:
+        conn.close()
+
+
+def _up_nav(*keys):
+    """Navigation context (current folder + visible files) for one admin.
+
+    Screens store it under the chat id, callbacks look it up by user id; in a
+    private chat those are the same number, in a group they are not, so both
+    keys are consulted instead of silently losing the open folder.
+    """
+    for key in keys:
+        if key in _UP_NAV:
+            return _UP_NAV[key]
+    return _UP_NAV.setdefault(keys[0], {"folder": None, "files": [], "folders": []})
+
+
+def list_folders():
+    """[(folder_name, number_count)] including folders that hold no files yet."""
+    counts = {}
+    try:
+        for name, nums_json in _up_read(
+                "SELECT folder_name, numbers FROM combos "
+                "WHERE folder_name IS NOT NULL AND TRIM(folder_name) != ''"):
+            try:
+                counts[name] = counts.get(name, 0) + len(json.loads(nums_json or "[]"))
+            except Exception:
+                counts.setdefault(name, 0)
+        for (name,) in _up_read("SELECT name FROM stock_folders ORDER BY id DESC"):
+            counts.setdefault(name, 0)
+    except Exception as e:
+        logger.debug(f"list_folders: {e}")
+    return sorted(counts.items(), key=lambda kv: kv[0].lower())
+
+
+def folder_exists(name):
+    """True when a folder with this name is already registered."""
+    name = (name or "").strip()
+    if not name:
+        return False
+    try:
+        if _up_read("SELECT 1 FROM stock_folders WHERE name=? LIMIT 1", (name,)):
+            return True
+        return bool(_up_read("SELECT 1 FROM combos WHERE folder_name=? LIMIT 1", (name,)))
+    except Exception:
+        return False
+
+
+def create_folder(name, admin_id=None):
+    """Register a folder. Returns (ok, message)."""
+    name = (name or "").strip().replace("|", "/")
+    if not name:
+        return False, "Folder name cannot be empty."
+    if len(name) > 40:
+        return False, "Folder name is too long — 40 characters max."
+    if folder_exists(name):
+        return False, f"A folder named <b>{html_mod.escape(name)}</b> already exists."
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("INSERT OR IGNORE INTO stock_folders (name, created_by, created_at) "
+                      "VALUES (?, ?, ?)", (name, admin_id, datetime.now().strftime("%Y-%m-%d %H:%M")))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return True, name
+
+
+def folder_files(folder_name):
+    """[{file_name,total,countries,app,price,prefix,uploaded_at}] newest file first."""
+    try:
+        rows = _up_read(
+            "SELECT file_name, country_code, numbers, app_name, price_per_otp, prefix, "
+            "uploaded_at FROM combos WHERE folder_name=? ORDER BY id DESC", (folder_name,))
+    except Exception as e:
+        logger.debug(f"folder_files({folder_name!r}): {e}")
+        rows = []
+    out, seen = [], {}
+    for fname, cc, nums_json, app, price, prefix, up_at in rows:
+        try:
+            nums = json.loads(nums_json or "[]")
+        except Exception:
+            nums = []
+        if fname not in seen:
+            meta = {"file_name": fname, "total": 0, "countries": [], "app": app,
+                    "price": price, "prefix": prefix, "uploaded_at": up_at}
+            seen[fname] = meta
+            out.append(meta)
+        meta = seen[fname]
+        meta["total"] += len(nums)
+        if cc not in meta["countries"]:
+            meta["countries"].append(cc)
+        if not meta["prefix"] and prefix:
+            meta["prefix"] = prefix
+    return out
+
+
+def file_rows(folder_name, file_name):
+    """Stock rows behind one file: [(cc, combo_index, numbers, app, price, prefix)]."""
+    sql = ("SELECT country_code, combo_index, numbers, app_name, price_per_otp, prefix "
+           "FROM combos WHERE folder_name=? AND file_name IS ?")
+    try:
+        raw = _up_read(sql, (folder_name, file_name))
+    except Exception as e:
+        logger.debug(f"file_rows({folder_name!r},{file_name!r}): {e}")
+        raw = []
+    rows = []
+    for cc, ci, nums_json, app, price, prefix in raw:
+        try:
+            nums = json.loads(nums_json or "[]")
+        except Exception:
+            nums = []
+        rows.append((cc, ci, nums, app, price, prefix))
+    return rows
+
+
+def file_exists(folder_name, file_name):
+    """True when this folder already holds a file with that display name."""
+    if not file_name:
+        return False
+    try:
+        return bool(_up_read("SELECT 1 FROM combos WHERE folder_name=? AND file_name=? LIMIT 1",
+                             (folder_name, file_name)))
+    except Exception:
+        return False
+
+
+def _file_label(file_name):
+    """Human label for a file; legacy rows without a name get a placeholder."""
+    return html_mod.escape(str(file_name)) if file_name else "<i>unnamed file</i>"
+
+
+def show_upload_home(chat_id, msg_id=None, notice=None, page=0):
+    """Upload hub: add a folder, or open one to manage its .txt files."""
+    folders = list_folders()
+    total = sum(c for _n, c in folders)
+    try:
+        page = int(page)
     except (TypeError, ValueError):
         page = 0
-    pages = max(1, (len(folders) + FOLDER_PAGE_SIZE - 1) // FOLDER_PAGE_SIZE)
+    pages = max(1, (len(folders) + UP_FOLDERS_PER_PAGE - 1) // UP_FOLDERS_PER_PAGE)
     page = max(0, min(page, pages - 1))
-    state["folder_page"] = page
-    window = folders[page * FOLDER_PAGE_SIZE:(page + 1) * FOLDER_PAGE_SIZE]
-    # Buttons carry a window index, not the name: a long or emoji folder name
-    # pushes callback_data past Telegram's 64-byte cap and kills the whole
-    # message with BUTTON_DATA_INVALID.
-    state["folder_options"] = [n for n, _c in window]
+    start = page * UP_FOLDERS_PER_PAGE
+    chunk = folders[start:start + UP_FOLDERS_PER_PAGE]
+    lines = [f"{pe('upload', chr(0x1F4E4))} <b>UPLOAD NUMBER</b>",
+             "\u2501" * 19,
+             f"{pe('archive', chr(0x1F4C2))} <b>Folders:</b> {len(folders)}  \u00b7  "
+             f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total}"]
+    if pages > 1:
+        lines.append(f"Page {page + 1}/{pages}")
+    if notice:
+        lines.append(notice)
     if not folders:
-        lines.append(f"{pe('warning_yellow', chr(0x26A0))} No folders yet \u2014 tap New Folder.")
-    elif pages > 1:
-        lines.append(f"{pe('list', chr(0x1F4CB))} Page {page + 1}/{pages} \u2014 "
-                     f"{len(folders)} folders")
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    for idx, (name, cnt) in enumerate(window):
-        markup.add(ibtn(f"{name} ({cnt})", callback_data=f"combo_folder|i:{idx}",
+        lines.append("")
+        lines.append("No folders yet \u2014 tap <b>\U0001F4C1 Add Folder</b> to create your first one.")
+    else:
+        lines.append("")
+        lines.append("Pick a folder to see its .txt files.")
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(ibtn("\U0001F4C1 Add Folder", callback_data="up_folder_new",
+                    style="success", icon="plus"))
+    for idx, (name, _cnt) in enumerate(chunk, start):
+        markup.add(ibtn(f"\U0001F4C2 {name}", callback_data=f"up_f|{idx}",
                         style="primary", icon="file"))
     if pages > 1:
-        nav = []
+        pager = []
         if page > 0:
-            nav.append(ibtn("\u25C0 Prev", callback_data=f"combo_folder_page|{page - 1}",
-                            style="primary", icon="back"))
+            pager.append(ibtn("\u25c0 Prev", callback_data=f"up_fp|{page - 1}",
+                              style="primary", icon="back"))
         if page < pages - 1:
-            nav.append(ibtn(f"Next {page + 2}/{pages}", callback_data=f"combo_folder_page|{page + 1}",
-                            style="success", icon="strelka_right"))
-        if nav:
-            markup.row(*nav)
-    markup.add(ibtn("New Folder", callback_data="combo_folder|__new__", style="success", icon="plus"))
-    markup.add(ibtn("No Folder", callback_data="combo_folder|__none__", style="primary", icon="back"))
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
+            pager.append(ibtn("Next \u25b6", callback_data=f"up_fp|{page + 1}", style="primary"))
+        if pager:
+            markup.row(*pager)
+    markup.add(ibtn("Back", callback_data="admin_combos", style="danger", icon="back"))
+
     text = "\n".join(lines)
     if msg_id:
-        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
-                                parse_mode="HTML", reply_markup=markup)
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def show_folder_files(chat_id, msg_id, folder_name, notice=None, page=0):
+    """File list of one folder, with Preview / Rename / Delete per file.
+
+    Files are paged; only the current page contributes buttons, but
+    nav["files"] keeps the *whole* list so an index still resolves after the
+    admin opens a file detail screen (which cannot carry a page number).
+    """
+    files = folder_files(folder_name)
+    nav = _UP_NAV.setdefault(chat_id, {"folder": None, "files": [], "folders": []})
+    nav["folder"] = folder_name
+    nav["files"] = [(folder_name, f["file_name"]) for f in files]
+
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    pages = max(1, (len(files) + UP_FILES_PER_PAGE - 1) // UP_FILES_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    nav["page"] = page
+    start = page * UP_FILES_PER_PAGE
+    chunk = files[start:start + UP_FILES_PER_PAGE]
+
+    lines = [f"{pe('archive', chr(0x1F4C2))} <b>{html_mod.escape(folder_name)}</b>",
+             "\u2501" * 19,
+             f"{pe('file', chr(0x1F4C4))} <b>Files:</b> {len(files)}  \u00b7  "
+             f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> "
+             f"{sum(f['total'] for f in files)}"]
+    if pages > 1:
+        lines.append(f"Page {page + 1}/{pages}")
+    if notice:
+        lines.append(notice)
+    if files:
+        lines.append("")
+        for i, meta in enumerate(chunk, start + 1):
+            flags = " ".join(_flag_for(cc) for cc in meta["countries"][:4]) or "\u2014"
+            price = meta["price"]
+            price_txt = f"${float(price):.4f}" if price is not None else "default"
+            when = (meta["uploaded_at"] or "")[:10]
+            lines.append(f"<b>{i}. {_file_label(meta['file_name'])}</b>")
+            lines.append(f"    {flags} \u00b7 {meta['total']} numbers \u00b7 "
+                         f"{html_mod.escape(str(meta['app'] or 'WhatsApp'))} \u00b7 "
+                         f"{price_txt} \u00b7 {when}")
     else:
+        lines.append("")
+        lines.append("No files in this folder yet \u2014 add a .txt to fill it.")
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for offset, meta in enumerate(chunk):
+        idx = start + offset
+        label = (meta["file_name"] or "unnamed")[:18]
+        markup.row(
+            ibtn(f"\U0001F441 {label}", callback_data=f"up_v|{idx}",
+                 style="primary", icon="eye"),
+            ibtn("Rename", callback_data=f"up_r|{idx}", style="success", icon="settings"),
+            ibtn("Delete", callback_data=f"up_d|{idx}", style="danger", icon="trash"),
+        )
+    if pages > 1:
+        pager = []
+        if page > 0:
+            pager.append(ibtn("\u25c0 Prev", callback_data=f"up_p|{page - 1}",
+                              style="primary", icon="back"))
+        if page < pages - 1:
+            pager.append(ibtn("Next \u25b6", callback_data=f"up_p|{page + 1}",
+                              style="primary"))
+        if pager:
+            markup.row(*pager)
+    markup.add(ibtn("\u2795 Add another .txt file", callback_data="up_file_new",
+                    style="success", icon="plus"))
+    markup.add(ibtn("\U0001F5D1 Delete folder", callback_data="up_folder_del",
+                    style="danger", icon="trash"))
+    markup.add(ibtn("Back", callback_data="up_home", style="primary", icon="back"))
+
+    text = "\n".join(lines)
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
-def combo_folder_selection(call):
-    """Admin picked (or is creating) the folder that holds this upload."""
-    state = _state_for(call)
-    if not state or state.get("step") != "choose_folder":
-        bot.answer_callback_query(call.id, "\u274c No pending upload.", show_alert=True)
-        return
-    choice = call.data.split("|", 1)[1]
-    chat_id = call.message.chat.id
-    msg_id = call.message.message_id
-    if choice.startswith("i:"):
+def show_file_detail(chat_id, msg_id, folder_name, file_name):
+    """One file: its metadata plus the first numbers, and its actions."""
+    rows = file_rows(folder_name, file_name)
+    nums, countries = [], []
+    app, price, prefix = "WhatsApp", None, None
+    for cc, _ci, ns, a, p, pre in rows:
+        nums.extend(ns)
+        if cc not in countries:
+            countries.append(cc)
+        app, price = a or app, (p if p is not None else price)
+        prefix = prefix or pre
+    nav = _UP_NAV.setdefault(chat_id, {"folder": None, "files": [], "folders": []})
+    nav["folder"] = folder_name
+    try:
+        idx = [i for i, (_f, n) in enumerate(nav["files"])
+               if _f == folder_name and n == file_name][0]
+    except (IndexError, ValueError):
+        idx = None
+
+    flags = " ".join(_flag_for(cc) for cc in countries) or "\u2014"
+    lines = [f"{pe('file', chr(0x1F4C4))} <b>{_file_label(file_name)}</b>",
+             "\u2501" * 19,
+             f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> {html_mod.escape(folder_name)}",
+             f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {flags} "
+             f"({len(countries)})",
+             f"{app_emoji_html(app)} <b>App:</b> {html_mod.escape(str(app))}",
+             f"{pe('dollar', chr(0x1F4B5))} <b>Price/OTP:</b> "
+             + (f"<code>${float(price):.4f}</code>" if price is not None else "global default"),
+             f"{pe('num', chr(0x1F522))} <b>Prefix:</b> "
+             + (f"<code>{html_mod.escape(str(prefix))}</code>" if prefix else "\u2014"),
+             f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {len(nums)}",
+             "\u2501" * 19]
+    for i, n in enumerate(nums[:15], 1):
+        lines.append(f"{i}. <code>{html_mod.escape(str(n))}</code>")
+    if len(nums) > 15:
+        lines.append(f"\u2026 and {len(nums) - 15} more")
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    if idx is not None:
+        markup.row(
+            ibtn("Rename", callback_data=f"up_r|{idx}", style="success", icon="settings"),
+            ibtn("Delete", callback_data=f"up_d|{idx}", style="danger", icon="trash"),
+        )
+    markup.add(ibtn("Back", callback_data="up_folder_open", style="primary", icon="back"))
+    text = "\n".join(lines)
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def delete_file(folder_name, file_name):
+    """Delete one file and release every number it had assigned to a user.
+
+    Releasing also clears the number_history rows of those numbers: the stock
+    they belonged to is gone, so keeping them as "ever-assigned" would only
+    poison the ledger of a file that no longer exists.
+    """
+    rows = file_rows(folder_name, file_name)
+    assigned = _assigned_number_keys()
+    released_keys = set()
+    for _cc, _ci, nums, _a, _p, _pre in rows:
+        for num in nums:
+            key = _num_key(num)
+            if key not in assigned:
+                continue
+            try:
+                release_number(num)
+                released_keys.add(key)
+            except Exception as e:
+                logger.warning(f"delete_file: release {num} failed: {e}")
+    with _db_lock:
+        conn = _get_conn()
         try:
-            _idx = int(choice[2:])
-        except (TypeError, ValueError):
-            _idx = -1
-        _opts = state.get("folder_options") or []
-        if not (0 <= _idx < len(_opts)):
-            bot.answer_callback_query(call.id, "\u274c Folder list expired \u2014 pick again.",
-                                      show_alert=True)
-            _show_folder_picker(chat_id, msg_id, state)
-            return
-        choice = _opts[_idx]
-    if choice == "__new__":
-        state["step"] = "folder_name"
-        set_state(chat_id, state)
-        set_state(call.from_user.id, state)
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
-        bot.edit_message_text(
-            f"{pe('archive', chr(0x1F4C2))} <b>NEW FOLDER</b>\n\n"
-            "Send the folder name (max 40 chars).\n"
-            "Example: <code>All In One</code> \u2014 every country you uploaded goes in together.",
-            chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
-        return
-    folder = "" if choice == "__none__" else choice[:40].strip()
-    state["folder_name"] = folder or None
-    state["step"] = "choose_app"
-    set_state(chat_id, state)
-    set_state(call.from_user.id, state)
-    _show_app_picker(chat_id, msg_id, state)
+            c = conn.cursor()
+            c.execute("DELETE FROM combos WHERE folder_name=? AND file_name IS ?",
+                      (folder_name, file_name))
+            for key in released_keys:
+                c.execute("DELETE FROM number_history WHERE number=?", (key,))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return len(released_keys)
+
+
+def rename_file(folder_name, old_name, new_name):
+    """Rename a file inside one folder. Returns (ok, message)."""
+    new_name = (new_name or "").strip().replace("|", "/")
+    if not new_name:
+        return False, "File name cannot be empty."
+    if len(new_name) > 40:
+        return False, "File name is too long \u2014 40 characters max."
+    if new_name != old_name and file_exists(folder_name, new_name):
+        return False, f"This folder already has a file named <b>{html_mod.escape(new_name)}</b>."
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE combos SET file_name=? WHERE folder_name=? AND file_name IS ?",
+                      (new_name, folder_name, old_name))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return True, new_name
 
 
 def delete_folder(folder_name):
     """Delete every row in a folder. Returns the number of numbers removed."""
     rows = get_folder_rows(folder_name)
     removed = sum(len(r[2]) for r in rows)
+    assigned = _assigned_number_keys()
+    released_keys = set()
+    for _cc, _ci, nums, *_rest in rows:
+        for num in nums:
+            key = _num_key(num)
+            if key not in assigned:
+                continue
+            try:
+                release_number(num)
+                released_keys.add(key)
+            except Exception as e:
+                logger.warning(f"delete_folder: release {num} failed: {e}")
     with _db_lock:
         conn = _get_conn()
         try:
             c = conn.cursor()
             c.execute("DELETE FROM combos WHERE folder_name=?", (folder_name,))
+            c.execute("DELETE FROM stock_folders WHERE name=?", (folder_name,))
+            for key in released_keys:
+                c.execute("DELETE FROM number_history WHERE number=?", (key,))
             conn.commit()
         finally:
             conn.close()
+    _persist_db()
     return removed
+
+
+# ──────────────────────────── upload wizard ────────────────────────────
+
+def _up_state(user_id):
+    """The upload wizard state dict for an admin, created on demand."""
+    state = user_states.get(user_id)
+    if not isinstance(state, dict):
+        state = {}
+        user_states[user_id] = state
+    return state
+
+
+def _up_store(chat_id, user_id, state):
+    """Keep the wizard state reachable from both chat and user keys."""
+    user_states[chat_id] = state
+    user_states[user_id] = state
+
+
+def _up_pending(state):
+    """The parsed-but-unsaved file being confirmed by the admin.
+
+    Created and stored on demand: the wizard steps mutate the returned dict
+    (app, price, prefix), and handing back a throwaway {} silently dropped
+    those answers when the pending entry was missing.
+    """
+    pending = state.get("up_pending")
+    if not isinstance(pending, dict):
+        pending = {}
+        state["up_pending"] = pending
+    return pending
+
+
+def parse_txt_numbers(text):
+    """Split a .txt payload into digit-only numbers, deduped, order preserved.
+
+    One number per line is the documented format, but admins paste all sorts of
+    things: CSV-ish lines, comma/semicolon lists, "+234 803 123 4567" spacing,
+    an index in front of the number. Long digit runs are taken as numbers on
+    their own; otherwise the line's runs are glued back together, so a spaced
+    number is not read as four numbers.
+    """
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        runs = re.findall(r'\d+', line)
+        if not runs:
+            continue
+        longs = [r for r in runs if 7 <= len(r) <= 15]
+        if longs:
+            candidates = longs
+        else:
+            joined = "".join(runs)
+            candidates = [joined] if 7 <= len(joined) <= 15 else [
+                r for r in runs if 5 <= len(r) <= 15]
+        for digits in candidates:
+            digits = digits.strip()
+            if digits.startswith("00") and len(digits) > 11:
+                digits = digits[2:]          # 0044… -> 44…
+            if 5 <= len(digits) <= 15 and digits not in out:
+                out.append(digits)
+    return out
+
+
+def group_numbers_by_country(numbers):
+    """({cc: [digits]}, skipped) — numbers whose country cannot be resolved."""
+    groups, skipped = {}, 0
+    for digits in numbers:
+        try:
+            cc = detect_country_from_number(digits)
+        except Exception:
+            cc = None
+        if not cc:
+            skipped += 1
+            continue
+        groups.setdefault(cc, []).append(digits)
+    return groups, skipped
+
+
+def show_upload_countries(chat_id, msg_id, state):
+    """Detected countries of the uploaded file — confirm or override."""
+    pending = _up_pending(state)
+    groups = pending.get("groups") or {}
+    lines = [f"{pe('checkmark', chr(0x2705))} <b>FILE PARSED</b>",
+             "\u2501" * 19,
+             f"{pe('file', chr(0x1F4C4))} <b>File:</b> {_file_label(pending.get('file_name'))}",
+             f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> "
+             f"{html_mod.escape(str(pending.get('folder') or '\u2014'))}",
+             f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> "
+             f"{sum(len(v) for v in groups.values())}",
+             f"{pe('earth', chr(0x1F30D))} <b>Countries detected:</b> {len(groups)}"]
+    for cc, nums in list(groups.items())[:10]:
+        lines.append(f"  {_flag_for(cc)} {html_mod.escape(str(_country_name(cc)))} \u2014 {len(nums)}")
+    if pending.get("skipped"):
+        lines.append(f"{pe('warning_yellow', chr(0x26A0))} Skipped (no country match): "
+                     f"{pending['skipped']}")
+    lines.append("\u2501" * 19)
+    lines.append("Confirm the countries above, or set one country code for every "
+                 "number in this file.")
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(ibtn("Confirm countries", callback_data="up_cc_ok", style="success", icon="checkmark"))
+    markup.add(ibtn("Set country manually", callback_data="up_cc_manual", style="primary", icon="earth"))
+    markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+    text = "\n".join(lines)
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def show_upload_apps(chat_id, msg_id, state):
+    """App picker for the file being added (default WhatsApp)."""
+    pending = _up_pending(state)
+    total = sum(len(v) for v in (pending.get("groups") or {}).values())
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for app in COMBO_APPS:
+        markup.add(ibtn(app, callback_data=f"up_app|{app}", style="primary", icon_id=app_icon_id(app)))
+    markup.add(ibtn("Custom App", callback_data="up_app_custom", style="success", icon="fire"))
+    markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+    text = (f"{pe('fire', chr(0x1F525))} <b>SELECT APP</b>\n"
+            + "\u2501" * 19 + "\n"
+            f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> "
+            f"{html_mod.escape(str(pending.get('folder') or '\u2014'))}\n"
+            f"{pe('file', chr(0x1F4C4))} <b>File:</b> {_file_label(pending.get('file_name'))}\n"
+            f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total}\n\n"
+            f"{pe('dollar', chr(0x1F4B5))} Next: app, then the price per OTP.")
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def show_upload_price(chat_id, msg_id, state):
+    """Price prompt after the app is picked; skipping inherits the global rate."""
+    pending = _up_pending(state)
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(ibtn("Skip (use global default)", callback_data="up_price_skip",
+                    style="primary", icon="dollar"))
+    markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+    text = (f"{pe('fire', chr(0x1F525))} <b>APP:</b> "
+            f"{html_mod.escape(str(pending.get('app') or 'WhatsApp'))}\n\n"
+            f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP</b>\n"
+            "Send the price per OTP for this file (e.g. <code>0.01</code>), "
+            "or skip to use the global default "
+            f"<code>${get_otp_price():.4f}</code>:")
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def show_upload_prefix(chat_id, msg_id, state):
+    """Prefix confirmation — auto-detected, editable."""
+    pending = _up_pending(state)
+    prefix = pending.get("prefix")
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(ibtn(f"Keep {prefix}" if prefix else "No prefix",
+                    callback_data="up_prefix_keep", style="success", icon="checkmark"))
+    markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+    text = (f"{pe('num', chr(0x1F522))} <b>PREFIX</b>\n\n"
+            f"Detected prefix: " + (f"<code>{html_mod.escape(str(prefix))}</code>"
+                                    if prefix else "<i>none</i>") + "\n\n"
+            "Send a prefix to show users (e.g. <code>234</code>), or keep the detected one.")
+    try:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def _stock_number_keys():
+    """Digits-only keys of every number currently sitting in stock."""
+    keys = set()
+    try:
+        for (nums_json,) in _up_read("SELECT numbers FROM combos"):
+            try:
+                for n in json.loads(nums_json or "[]"):
+                    k = _num_key(n)
+                    if k:
+                        keys.add(k)
+            except Exception:
+                continue
+    except Exception as e:
+        logger.debug(f"_stock_number_keys: {e}")
+    return keys
+
+
+def save_uploaded_file(pending, admin_id):
+    """Write a parsed .txt into stock, one row per country. Never broadcasts.
+
+    Numbers already present anywhere in stock are skipped: re-uploading the same
+    .txt (or a file overlapping another folder) used to store the same lines
+    twice, and the allocator could then hand one line to two different users.
+    """
+    folder = pending.get("folder")
+    file_name = pending.get("file_name")
+    groups = pending.get("groups") or {}
+    app = pending.get("app") or "WhatsApp"
+    price = pending.get("price")
+    prefix = pending.get("prefix")
+    if not folder or not groups:
+        return 0
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    known = _stock_number_keys()
+    cleaned = {}
+    for cc, nums in groups.items():
+        kept = []
+        for n in nums:
+            key = _num_key(n)
+            if not key or key in known:
+                continue
+            known.add(key)
+            kept.append(str(n))
+        if kept:
+            cleaned[cc] = kept
+    if not cleaned:
+        return 0
+    saved = 0
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            for cc, nums in cleaned.items():
+                c.execute("SELECT MAX(combo_index) FROM combos WHERE country_code=?", (cc,))
+                max_idx = c.fetchone()[0]
+                next_idx = 1 if max_idx is None else max_idx + 1
+                c.execute(
+                    "INSERT INTO combos (country_code, combo_index, numbers, app_name, "
+                    "price_per_otp, folder_name, prefix, file_name, uploaded_by, uploaded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (cc, next_idx, json.dumps(nums), app, price, folder,
+                     prefix or detect_prefix(nums), file_name, admin_id, stamp))
+                saved += len(nums)
+            c.execute("INSERT OR IGNORE INTO stock_folders (name, created_by, created_at) "
+                      "VALUES (?, ?, ?)", (folder, admin_id, stamp))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return saved
+
+
+def notify_admins_new_stock(folder, file_name):
+    """Admin-only 'new stock' note. Carries no numbers and no per-file counts."""
+    try:
+        admins = get_all_admins() or [ADMIN_ID]
+    except Exception:
+        admins = [ADMIN_ID]
+    text = (f"{pe('upload', chr(0x1F4E4))} <b>NEW STOCK ADDED</b>\n"
+            f"{pe('archive', chr(0x1F4C2))} Folder: {html_mod.escape(str(folder))}\n"
+            f"{pe('file', chr(0x1F4C4))} File: {_file_label(file_name)}")
+    for aid in admins:
+        try:
+            bot.send_message(aid, text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+def _up_finish(chat_id, msg_id, state, user_id):
+    """Save the pending file, then show the folder's file list again."""
+    pending = _up_pending(state)
+    folder, file_name = pending.get("folder"), pending.get("file_name")
+    saved = save_uploaded_file(pending, user_id)
+    state.pop("up_pending", None)
+    state.pop("step", None)
+    _up_store(chat_id, user_id, state)
+    if not folder:
+        show_upload_home(chat_id, msg_id)
+        return
+    if saved:
+        notice = (f"\n{pe('checkmark', chr(0x2705))} <b>Saved {saved} numbers</b> "
+                  f"to {_file_label(file_name)}.")
+    else:
+        notice = (f"\n{pe('warning_yellow', chr(0x26A0))} <b>Nothing new to add</b> \u2014 "
+                  f"every number in {_file_label(file_name)} is already in stock.")
+    show_folder_files(chat_id, msg_id, folder, notice=notice)
+    if saved:
+        notify_admins_new_stock(folder, file_name)
+
+
+def _up_resolve_file(call, idx):
+    """(folder, file_name) for a callback index, or None when the list changed."""
+    chat_id = call.message.chat.id if call.message else call.from_user.id
+    nav = _up_nav(call.from_user.id, chat_id)
+    files = nav.get("files") or []
+    try:
+        folder, file_name = files[int(idx)]
+    except (IndexError, TypeError, ValueError):
+        bot.answer_callback_query(call.id, "List changed \u2014 open the folder again.",
+                                  show_alert=True)
+        return None
+    return folder, file_name
+
+
+def up_callback(call):
+    """All upload-wizard callbacks (folder/file navigation and confirmation)."""
+    data = call.data or ""
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id if call.message else user_id
+    msg_id = call.message.message_id if call.message else None
+    state = _up_state(user_id)
+    nav = _up_nav(user_id, chat_id)
+
+    if not is_admin(user_id):
+        bot.answer_callback_query(call.id, "\u274c Admins only.", show_alert=True)
+        return
+
+    if data == "up_home":
+        show_upload_home(chat_id, msg_id)
+        return
+
+    if data.startswith("up_p|"):
+        if not nav.get("folder"):
+            show_upload_home(chat_id, msg_id)
+            return
+        show_folder_files(chat_id, msg_id, nav["folder"],
+                          page=data.split("|", 1)[1])
+        return
+
+    if data.startswith("up_fp|"):
+        show_upload_home(chat_id, msg_id, page=data.split("|", 1)[1])
+        return
+
+    if data == "up_folder_new":
+        state["step"] = "up_folder_name"
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="up_home", style="danger", icon="cross"))
+        text = (f"{pe('archive', chr(0x1F4C2))} <b>NEW FOLDER</b>\n\n"
+                "Send the folder name (1\u201340 characters).\n"
+                "Example: <code>All In One</code>")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("up_f|"):
+        try:
+            name = list_folders()[int(data.split("|", 1)[1])][0]
+        except (IndexError, TypeError, ValueError):
+            bot.answer_callback_query(call.id, "Folder list changed \u2014 reopen Upload.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        show_folder_files(chat_id, msg_id, name)
+        return
+
+    if data == "up_folder_open":
+        if not nav.get("folder"):
+            show_upload_home(chat_id, msg_id)
+            return
+        show_folder_files(chat_id, msg_id, nav["folder"], page=nav.get("page", 0))
+        return
+
+    if data == "up_file_new":
+        if not nav.get("folder"):
+            show_upload_home(chat_id, msg_id)
+            return
+        state["up_folder"] = nav["folder"]
+        state["step"] = "up_file_name"
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Use the .txt file's own name", callback_data="up_file_autoname",
+                        style="primary", icon="file"))
+        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="danger", icon="cross"))
+        text = (f"{pe('file', chr(0x1F4C4))} <b>NEW .TXT FILE</b>\n\n"
+                f"Folder: <b>{html_mod.escape(nav['folder'])}</b>\n\n"
+                "Send the display name for this file (1\u201340 characters), "
+                "or tap below to use the uploaded file's own name.")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "up_file_autoname":
+        folder = state.get("up_folder") or nav.get("folder")
+        if not folder:
+            show_upload_home(chat_id, msg_id)
+            return
+        state["up_folder"] = folder
+        state["up_file_name"] = None          # resolved from the upload itself
+        state["step"] = "up_wait_file"
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="danger", icon="cross"))
+        text = (f"{pe('upload', chr(0x1F4E4))} <b>UPLOAD .TXT</b>\n\n"
+                f"Folder: <b>{html_mod.escape(folder)}</b>\n\n"
+                "Send the <b>.txt</b> file now (one number per line, any country).\n"
+                "Only .txt is accepted.")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "up_cc_ok":
+        pending = _up_pending(state)
+        if not pending.get("groups"):
+            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        state["step"] = "up_app"
+        _up_store(chat_id, user_id, state)
+        show_upload_apps(chat_id, msg_id, state)
+        return
+
+    if data == "up_cc_manual":
+        if not _up_pending(state).get("groups"):
+            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        state["step"] = "up_country_code"
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+        text = ("\U0001F30D <b>SET COUNTRY</b>\n\n"
+                "Send the country code for every number in this file "
+                "(e.g. <code>234</code> for Nigeria, <code>1</code> for USA).")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("up_app|"):
+        app = data.split("|", 1)[1]
+        if not _up_pending(state).get("groups"):
+            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        _up_pending(state)["app"] = app
+        state["step"] = "up_price"
+        _up_store(chat_id, user_id, state)
+        show_upload_price(chat_id, msg_id, state)
+        return
+
+    if data == "up_app_custom":
+        state["step"] = "up_custom_app"
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+        text = (f"{pe('fire', chr(0x1F525))} <b>CUSTOM APP</b>\n\n"
+                "Type the app / service name (e.g. <code>MegaPari</code>).")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "up_price_skip":
+        if not _up_pending(state).get("groups"):
+            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        _up_pending(state)["price"] = None
+        state["step"] = "up_prefix"
+        _up_store(chat_id, user_id, state)
+        show_upload_prefix(chat_id, msg_id, state)
+        return
+
+    if data == "up_prefix_keep":
+        if not _up_pending(state).get("groups"):
+            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
+                                      show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        _up_finish(chat_id, msg_id, state, user_id)
+        return
+
+    if data == "up_cancel":
+        state.pop("step", None)
+        state.pop("up_pending", None)
+        state.pop("up_folder", None)
+        _up_store(chat_id, user_id, state)
+        bot.answer_callback_query(call.id, "Cancelled.")
+        if nav.get("folder"):
+            show_folder_files(chat_id, msg_id, nav["folder"], page=nav.get("page", 0))
+        else:
+            show_upload_home(chat_id, msg_id)
+        return
+
+    if data.startswith("up_v|"):
+        target = _up_resolve_file(call, data.split("|", 1)[1])
+        if target:
+            show_file_detail(chat_id, msg_id, target[0], target[1])
+        return
+
+    if data.startswith("up_r|"):
+        target = _up_resolve_file(call, data.split("|", 1)[1])
+        if not target:
+            return
+        state["step"] = "up_rename"
+        state["up_target"] = target
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="danger", icon="cross"))
+        text = (f"{pe('settings', chr(0x2699))} <b>RENAME FILE</b>\n\n"
+                f"Current: {_file_label(target[1])}\n\n"
+                "Send the new display name (1\u201340 characters).")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("up_d|"):
+        target = _up_resolve_file(call, data.split("|", 1)[1])
+        if not target:
+            return
+        state["up_delete_file"] = target
+        _up_store(chat_id, user_id, state)
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Yes, delete it", callback_data="up_d_yes", style="danger", icon="trash"))
+        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="primary", icon="back"))
+        text = (f"{pe('trash', chr(0x1F5D1))} <b>DELETE FILE?</b>\n\n"
+                f"{_file_label(target[1])} will be removed from "
+                f"<b>{html_mod.escape(target[0])}</b>.\n"
+                "Any number from it already assigned to a user is released first.")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "up_d_yes":
+        target = state.get("up_delete_file")
+        state.pop("up_delete_file", None)
+        _up_store(chat_id, user_id, state)
+        if not target:
+            bot.answer_callback_query(call.id, "Nothing to delete.", show_alert=True)
+            show_upload_home(chat_id, msg_id)
+            return
+        released = delete_file(target[0], target[1])
+        bot.answer_callback_query(call.id, f"File deleted ({released} numbers released).")
+        show_folder_files(chat_id, msg_id, target[0])
+        return
+
+    if data == "up_folder_del":
+        folder = nav.get("folder")
+        if not folder:
+            show_upload_home(chat_id, msg_id)
+            return
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Yes, delete the folder", callback_data="up_folder_del_yes",
+                        style="danger", icon="trash"))
+        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="primary", icon="back"))
+        text = (f"{pe('trash', chr(0x1F5D1))} <b>DELETE FOLDER?</b>\n\n"
+                f"<b>{html_mod.escape(folder)}</b> and every file inside it will be "
+                "removed, and their numbers released.")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "up_folder_del_yes":
+        folder = nav.get("folder")
+        if not folder:
+            show_upload_home(chat_id, msg_id)
+            return
+        removed = delete_folder(folder)
+        nav["folder"] = None
+        nav["files"] = []
+        bot.answer_callback_query(call.id, f"Folder deleted ({removed} numbers).")
+        show_upload_home(chat_id, msg_id,
+                         notice=f"\n{pe('checkmark', chr(0x2705))} Deleted "
+                                f"<b>{html_mod.escape(folder)}</b>.")
+        return
+
+    # Unknown upload callback: fall back to the hub rather than dead-ending.
+    show_upload_home(chat_id, msg_id)
+
 
 def get_all_combos():
     conn = sqlite3.connect(DB_PATH)
@@ -2926,18 +3852,20 @@ def get_available_numbers(country_code, combo_index=1, user_id=None):
     all_numbers = get_combo(country_code, combo_index, user_id)
     if not all_numbers:
         return []
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
     used_numbers = set()
-    for (cell,) in c.fetchall():
-        used_numbers.update(k for k in (_num_key(p) for p in _split_assigned(cell)) if k)
-    # Exclude numbers ever assigned to another user (user_id=None excludes all history)
-    c.execute("SELECT DISTINCT number, user_id FROM number_history")
-    for hnum, huid in c.fetchall():
-        if hnum and (user_id is None or huid != user_id):
-            used_numbers.add(str(hnum))
-    conn.close()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        c = conn.cursor()
+        c.execute("SELECT assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
+        for (cell,) in c.fetchall():
+            used_numbers.update(k for k in (_num_key(p) for p in _split_assigned(cell)) if k)
+        # Exclude numbers ever assigned to another user (user_id=None excludes all history)
+        c.execute("SELECT DISTINCT number, user_id FROM number_history")
+        for hnum, huid in c.fetchall():
+            if hnum and (user_id is None or huid != user_id):
+                used_numbers.add(_num_key(hnum))
+    finally:
+        conn.close()
     return [num for num in all_numbers if _num_key(num) not in used_numbers]
 
 def credit_unmatched_otp():
@@ -4780,6 +5708,259 @@ def _safe_reply_to(message, text=None, *args, **kwargs):
         logger.warning(f"Telegram rejected premium emoji on reply_to: {e}")
         return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
 bot.reply_to = _safe_reply_to
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
+                     and str(get_state(msg).get("step", "")).startswith("up_")
+                     and get_state(msg).get("step") != "up_wait_file"
+                     and is_admin(msg.from_user.id))
+def up_text_steps(message):
+    """Text answers for the upload wizard: names, country code, app, price, prefix."""
+    state = get_state(message)
+    step = str(state.get("step") or "")
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    raw = (message.text or "").strip()
+
+    if raw == "/cancel":
+        for key in ("step", "up_pending", "up_folder", "up_target", "up_delete_file"):
+            state.pop(key, None)
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
+        show_upload_home(chat_id)
+        return
+
+    if step == "up_folder_name":
+        ok, result = create_folder(raw, user_id)
+        if not ok:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} {result}\nSend another name:",
+                         parse_mode="HTML")
+            return
+        state.pop("step", None)
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Folder "
+                              f"<b>{html_mod.escape(result)}</b> created.",
+                     parse_mode="HTML")
+        _UP_NAV.setdefault(user_id, {})["folder"] = result
+        _UP_NAV[user_id]["files"] = []
+        show_folder_files(chat_id, None, result,
+                          notice="\n\U0001F4C4 Now add a .txt file with "
+                                 "<b>\u2795 Add another .txt file</b>.")
+        return
+
+    if step == "up_file_name":
+        folder = state.get("up_folder")
+        if not folder:
+            show_upload_home(chat_id)
+            return
+        name = raw.replace("|", "/")
+        if not name:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} Name cannot be empty. Send again:",
+                         parse_mode="HTML")
+            return
+        if len(name) > 40:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} 40 characters max. Send again:",
+                         parse_mode="HTML")
+            return
+        if file_exists(folder, name):
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} This folder already has a file "
+                                  f"named <b>{html_mod.escape(name)}</b>. Send another name:",
+                         parse_mode="HTML")
+            return
+        state["up_file_name"] = name
+        state["step"] = "up_wait_file"
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message,
+                     f"{pe('upload', chr(0x1F4E4))} <b>UPLOAD .TXT</b>\n\n"
+                     f"Folder: <b>{html_mod.escape(folder)}</b>\n"
+                     f"File: <b>{html_mod.escape(name)}</b>\n\n"
+                     "Send the <b>.txt</b> file now (one number per line, any country).\n"
+                     "Only .txt is accepted.",
+                     parse_mode="HTML")
+        return
+
+    if step == "up_country_code":
+        digits = clean_number(raw)
+        if not digits or len(digits) > 4:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} Send a country code like "
+                                  "<code>234</code>:", parse_mode="HTML")
+            return
+        pending = _up_pending(state)
+        grouped = [n for nums in (pending.get("groups") or {}).values() for n in nums]
+        all_nums = list(dict.fromkeys(grouped or list(pending.get("all_numbers") or [])))
+        if not all_nums:
+            show_upload_home(chat_id)
+            return
+        pending["groups"] = {digits: all_nums}
+        pending["override"] = digits
+        state["step"] = "up_app"
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} All {len(all_nums)} numbers set to "
+                              f"<b>{html_mod.escape(_country_name(digits))}</b>.",
+                     parse_mode="HTML")
+        show_upload_apps(chat_id, None, state)
+        return
+
+    if step == "up_custom_app":
+        app = raw[:32]
+        if not app:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} App name cannot be empty:",
+                         parse_mode="HTML")
+            return
+        _up_pending(state)["app"] = app
+        state["step"] = "up_price"
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} App set to "
+                              f"<b>{html_mod.escape(app)}</b>.", parse_mode="HTML")
+        show_upload_price(chat_id, None, state)
+        return
+
+    if step == "up_price":
+        try:
+            price = float(raw.replace("$", "").strip())
+            if price < 0:
+                raise ValueError
+        except ValueError:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} Invalid price. "
+                                  "Send a number like <code>0.01</code>:", parse_mode="HTML")
+            return
+        _up_pending(state)["price"] = price
+        state["step"] = "up_prefix"
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Price set to "
+                              f"<code>${price:.4f}</code>.", parse_mode="HTML")
+        show_upload_prefix(chat_id, None, state)
+        return
+
+    if step == "up_prefix":
+        prefix = clean_number(raw) or None
+        _up_pending(state)["prefix"] = prefix
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Prefix: "
+                              f"<code>{html_mod.escape(str(prefix or '\u2014'))}</code>",
+                     parse_mode="HTML")
+        _up_finish(chat_id, None, state, user_id)
+        return
+
+    if step == "up_rename":
+        target = state.get("up_target")
+        if not target:
+            show_upload_home(chat_id)
+            return
+        ok, result = rename_file(target[0], target[1], raw)
+        if not ok:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} {result}\nSend another name:",
+                         parse_mode="HTML")
+            return
+        state.pop("step", None)
+        state.pop("up_target", None)
+        _up_store(chat_id, user_id, state)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Renamed to "
+                              f"<b>{html_mod.escape(result)}</b>.", parse_mode="HTML")
+        show_folder_files(chat_id, None, target[0])
+        return
+
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
+                     and get_state(msg).get("step") == "up_wait_file"
+                     and is_admin(msg.from_user.id),
+                     content_types=['document', 'photo', 'video', 'audio', 'voice', 'text'])
+def up_file_upload_handler(message):
+    """Receive the .txt for the pending file; reject anything that is not .txt."""
+    state = get_state(message)
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+
+    def _reject(text):
+        bot.reply_to(message, text, parse_mode="HTML")
+
+    if message.content_type != 'document':
+        _reject(f"{pe('cross', chr(0x274C))} That is not a .txt file.\n"
+                "Send a <b>.txt</b> attachment \u2014 .csv, .xlsx, images and audio "
+                "are not accepted.")
+        return
+
+    doc = message.document
+    fname = doc.file_name or ""
+    if not fname.lower().endswith(".txt"):
+        _reject(f"{pe('cross', chr(0x274C))} Only <b>.txt</b> files are accepted \u2014 "
+                f"got <code>{html_mod.escape(fname or 'unnamed')}</code>.\n"
+                ".csv, .xlsx, images and audio are not accepted.")
+        return
+
+    folder = state.get("up_folder")
+    if not folder:
+        clear_state(message)
+        _reject(f"{pe('cross', chr(0x274C))} Session expired \u2014 start again from Upload.")
+        show_upload_home(chat_id)
+        return
+
+    file_name = str(state.get("up_file_name") or "").strip()
+    if not file_name:
+        # Auto name from the upload itself, made unique inside the folder: two
+        # files sharing one name would merge into a single entry in the list.
+        base = os.path.splitext(os.path.basename(fname or ""))[0].strip()[:40] or "stock"
+        file_name, n = base, 2
+        while file_exists(folder, file_name):
+            suffix = f" ({n})"
+            file_name = base[:max(1, 40 - len(suffix))] + suffix
+            n += 1
+
+    try:
+        file_info = bot.get_file(doc.file_id)
+        payload = bot.download_file(file_info.file_path)
+    except Exception as e:
+        logger.warning(f"upload: download failed: {e}")
+        _reject(f"{pe('cross', chr(0x274C))} Could not download that file. Try again.")
+        return
+
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        staged = os.path.join(UPLOAD_DIR, f"{int(time.time())}_{os.path.basename(fname)}")
+        with open(staged, "wb") as f:
+            f.write(payload)
+    except Exception as e:
+        logger.warning(f"upload: staging failed: {e}")
+        staged = None
+
+    try:
+        text = payload.decode("utf-8", errors="replace")
+    except Exception:
+        text = ""
+
+    numbers = parse_txt_numbers(text)
+    if not numbers:
+        _reject(f"{pe('cross', chr(0x274C))} No usable numbers found in that file.")
+        return
+
+    groups, skipped = group_numbers_by_country(numbers)
+
+    # Every parsed number is kept in the pending state: when no country matched,
+    # the country step has to be able to regroup them, and it used to look only
+    # at pending["groups"] (empty in that case), so the upload dead-ended.
+    pending = {
+        "folder": folder,
+        "file_name": file_name,
+        "path": staged,
+        "groups": groups,
+        "all_numbers": numbers,
+        "skipped": skipped,
+        "app": "WhatsApp",
+        "price": None,
+        "prefix": detect_prefix(numbers) if groups else None,
+    }
+    state["up_pending"] = pending
+    state["step"] = "up_countries" if groups else "up_country_code"
+    _up_store(chat_id, user_id, state)
+    if groups:
+        show_upload_countries(chat_id, None, state)
+        return
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
+    bot.send_message(chat_id,
+                     f"{pe('earth', chr(0x1F30D))} <b>SET COUNTRY</b>\n\n"
+                     f"{pe('stats', chr(0x1F4CA))} <b>Numbers read:</b> {len(numbers)}\n\n"
+                     "No country could be detected. Send the country code for every number "
+                     "in this file (e.g. <code>234</code> for Nigeria, <code>1</code> for USA).",
+                     parse_mode="HTML", reply_markup=markup)
 
 # Media senders: captions are passed as a keyword in this codebase, so upgrade
 # that keyword and fall back the same way if Telegram refuses the premium tag.
@@ -9121,8 +10302,20 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
             bot.register_next_step_handler_by_chat_id(chat_id, process_others_country)
         return
 
-    if data.startswith("stock_get|"):
-        show_folder_stock(chat_id, msg_id, data.split("|", 1)[1])
+    # A stock link is an allocation request, not a catalogue: the user gets
+    # num_per_request numbers from that scope. Only admins browse the list.
+    if data.startswith("stock_claim|") or data.startswith("stock_get|"):
+        _skey = data.split("|", 1)[1]
+        _scope = resolve_stock_scope(_skey)
+        if not _scope:
+            bot.edit_message_text(f"{pe('cross', chr(0x274C))} This stock entry no longer exists.",
+                                  chat_id, msg_id, parse_mode="HTML")
+            return
+        if is_admin(user_id):
+            show_folder_stock(chat_id, msg_id, _skey)
+            return
+        _rows, _app, _price, _prefix, _label = _scope_rows(_scope)
+        allocate_numbers(chat_id, _rows, app_name=_app, msg_id=msg_id, label=_label)
         return
 
     if data.startswith("stock_page|"):
@@ -9144,21 +10337,9 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         show_folder_stock(chat_id, msg_id, _skey, cc_filter=_scc)
         return
 
-    if data.startswith("combo_folder_page|"):
-        state = _state_for(call)
-        if not state or state.get("step") != "choose_folder":
-            bot.answer_callback_query(call.id, "\u274c No pending upload.", show_alert=True)
-            return
-        try:
-            state["folder_page"] = int(data.split("|", 1)[1])
-        except (TypeError, ValueError):
-            state["folder_page"] = 0
-        set_state(call.message.chat.id, state)
-        _show_folder_picker(call.message.chat.id, call.message.message_id, state)
-        return
-
-    if data.startswith("combo_folder|"):
-        combo_folder_selection(call)
+    # Folder → file → numbers upload wizard (admin only; guarded inside).
+    if data.startswith("up_"):
+        up_callback(call)
         return
 
     if data.startswith("usr_app|"):
@@ -9192,15 +10373,6 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         return
 
     if is_admin(user_id):
-        if data.startswith("combo_app|"):
-            combo_app_selection(call)
-            return
-        if data == "combo_app_custom":
-            combo_app_custom_selection(call)
-            return
-        if data in ("combo_price_skip", "combo_price_cancel"):
-            combo_price_callbacks(call)
-            return
         handle_admin_callback(call, data, chat_id, msg_id)
     else:
         if data.startswith("copy_"):
@@ -9242,6 +10414,77 @@ def _strip_cc(number, country_key):
     if len(str(number)) > cc_len:
         return str(number)[cc_len:]
     return str(number)
+
+
+def allocate_numbers(chat_id, rows, app_name=None, msg_id=None, label=None):
+    """Hand num_per_request free numbers from *rows* to a user, on demand.
+
+    Allocation happens here and only here — never at upload time. Numbers are
+    drawn from stock, recorded in number_history, and the user's previous
+    assignment is released first so nobody hoards several numbers.
+    """
+    entries, seen = [], set()
+    for row in rows or []:
+        cc = row[0]
+        nums = row[2] if len(row) > 2 else []
+        for n in nums or []:
+            key = _num_key(n)
+            if key and key not in seen:
+                seen.add(key)
+                entries.append((cc, key))
+    if not entries:
+        bot.edit_message_text(
+            f"{pe('cross', chr(0x274C))} <b>{html_mod.escape(str(label or 'This stock'))}</b> "
+            "is out of stock.", chat_id, msg_id, parse_mode="HTML")
+        return []
+
+    used = _assigned_number_keys()
+    available = [(cc, n) for cc, n in entries if n not in used]
+    if not available:
+        bot.edit_message_text(f"{pe('warning_yellow', chr(0x26A0))} All numbers currently in use.",
+                              chat_id, msg_id, parse_mode="HTML")
+        return []
+
+    try:
+        num_per_req = int(get_setting('num_per_request') or 1)
+    except (TypeError, ValueError):
+        num_per_req = 1
+    num_per_req = max(1, min(num_per_req, len(available)))
+
+    # Drop the previous assignment before handing out new ones.
+    old_user = get_user(chat_id)
+    old_cell = old_user[5] if (old_user and len(old_user) > 5) else ""
+    if old_cell:
+        try:
+            release_number(old_cell)
+        except Exception as e:
+            logger.warning(f"allocate_numbers: release failed for {chat_id}: {e}")
+
+    picked = random.sample(available, num_per_req)
+    country_cc = picked[0][0] if picked else None
+    app_name = app_name or next((r[3] for r in (rows or []) if len(r) > 3 and r[3]), "WhatsApp")
+
+    assigned = []
+    for _cc, num in picked:
+        try:
+            if assign_number_to_user(chat_id, num):
+                assigned.append(num)
+        except Exception as e:
+            logger.warning(f"allocate_numbers: assign {num} failed: {e}")
+    if not assigned:
+        bot.edit_message_text(f"{pe('cross', chr(0x274C))} Could not assign a number, try again.",
+                              chat_id, msg_id, parse_mode="HTML")
+        return []
+
+    try:
+        save_user(chat_id, country_code=country_cc)
+        log_user_activity(chat_id, "number_fetched", f"{app_name}/{country_cc}")
+    except Exception:
+        pass
+
+    _show_number_display(chat_id, msg_id, assigned[0], country_cc, app_name,
+                         extra_numbers=assigned if len(assigned) > 1 else None)
+    return assigned
 
 
 def _show_number_display(chat_id, message_id, number, country_key, app_name, extra_numbers=None):
@@ -9329,33 +10572,28 @@ def fetch_number_logic(chat_id, app_name, country_key, message_id):
     if rl_err:
         bot.edit_message_text(rl_err, chat_id, message_id, parse_mode="HTML")
         return
+    numbers = []
     conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    # FIXED: Only pull numbers from combos belonging to the selected app (all combo indexes)
-    c.execute("SELECT numbers FROM combos WHERE country_code=? AND app_name=? ORDER BY combo_index", (country_key, app_name))
-    rows = c.fetchall()
-    conn.close()
+    try:
+        c = conn.cursor()
+        # Only pull numbers from combos belonging to the selected app (all combo indexes)
+        c.execute("SELECT numbers FROM combos WHERE country_code=? AND app_name=? ORDER BY combo_index",
+                  (country_key, app_name))
+        rows = c.fetchall()
+        for (nums_json,) in rows:
+            try:
+                numbers.extend(json.loads(nums_json))
+            except Exception:
+                pass
+    finally:
+        conn.close()
     if not rows:
         bot.edit_message_text("\u274c No numbers for this country.", chat_id, message_id, parse_mode="HTML")
         return
-    numbers = []
-    for r in rows:
-        try:
-            numbers.extend(json.loads(r[0]))
-        except Exception:
-            pass
-    used = set()
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
-    for (cell,) in c.fetchall():
-        used.update(k for k in (_num_key(p) for p in _split_assigned(cell)) if k)
-    # Numbers ever assigned to a DIFFERENT user are never handed out again
-    c.execute("SELECT DISTINCT number, user_id FROM number_history")
-    for hnum, huid in c.fetchall():
-        if hnum and huid != chat_id:
-            used.add(str(hnum))
-    conn.close()
+    # One shared view of "already gone": assigned cells plus the ever-assigned
+    # ledger. The old inline copy compared the raw cell against a digits-only
+    # key, so a released number could be handed out again.
+    used = _assigned_number_keys()
     available = [n for n in numbers if _num_key(n) not in used]
     if not available:
         bot.edit_message_text("\u274c All numbers currently in use.", chat_id, message_id, parse_mode="HTML")
@@ -9378,17 +10616,25 @@ def fetch_number_logic(chat_id, app_name, country_key, message_id):
         release_number(old_cell)
 
     # Assign num_per_req numbers
-    assigned_numbers = random.sample(available, min(num_per_req, len(available)))
-    assigned = assigned_numbers[0]  # Primary number for display
+    assigned_numbers_pick = random.sample(available, min(num_per_req, len(available)))
 
-    # Save all assigned numbers (store as comma-separated in assigned_number)
-    if len(assigned_numbers) > 1:
-        save_user(chat_id, country_code=country_key, assigned_number=",".join(assigned_numbers))
-        for num in assigned_numbers:
-            assign_number_to_user(chat_id, num)
-    else:
-        assign_number_to_user(chat_id, assigned)
-        save_user(chat_id, country_code=country_key, assigned_number=assigned)
+    # Assign one by one: assign_number_to_user appends to the cell and writes the
+    # ever-assigned ledger. Pre-filling assigned_number first made that append a
+    # no-op, so the numbers never reached number_history and could be handed to
+    # somebody else later.
+    save_user(chat_id, country_code=country_key)
+    assigned_numbers = []
+    for num in assigned_numbers_pick:
+        try:
+            if assign_number_to_user(chat_id, num):
+                assigned_numbers.append(num)
+        except Exception as e:
+            logger.warning(f"fetch_number_logic: assign {num} failed: {e}")
+    if not assigned_numbers:
+        bot.edit_message_text("\u274c Could not assign a number, try again.",
+                              chat_id, message_id, parse_mode="HTML")
+        return
+    assigned = assigned_numbers[0]
     try:
         log_user_activity(chat_id, "number_fetched", f"{app_name}/{country_key}")
     except Exception:
@@ -9986,9 +11232,14 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
+    # Upload entry point: folder → .txt file → numbers.
+    if data in ("admin_upload", "admin_add_combo_txt"):
+        show_upload_home(chat_id, msg_id)
+        return
+
     if data == "admin_combos":
         combos = get_all_combos()
-        folders = get_folder_names()
+        folders = list_folders()
         markup = types.InlineKeyboardMarkup(row_width=1)
         grand_total = 0
         for fname, _cnt in folders:
@@ -10008,14 +11259,15 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             app_icon = app_emoji_html(app_name)
             markup.add(ibtn(f"{name} ({app_icon} {app_name})", callback_data=f"admin_view_combo|{cc}|{ci}",
                             style="primary", icon_id=flag_icon_id(iso)))
-        markup.add(ibtn("Add Combo (TXT)", callback_data="admin_add_combo_txt", style="success", icon="plus"))
+        markup.add(ibtn("\U0001F4E4 Upload Number", callback_data="admin_upload",
+                        style="success", icon="upload"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="danger", icon="back"))
         bot.edit_message_text(
             f"{pe('archive', chr(0x1F4C2))} <b>COMBO MANAGEMENT</b>\n"
             + "\u2501" * 19 + "\n"
             f"{pe('stats', chr(0x1F4CA))} Folders: <b>{len(folders)}</b>  \u00b7  "
             f"Combos: <b>{len(combos)}</b>  \u00b7  Numbers: <b>{grand_total}</b>\n\n"
-            "Tap a folder to inspect or delete it.",
+            "Tap \U0001F4E4 Upload Number to add a folder and put .txt files in it.",
             chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -10039,11 +11291,21 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             _lines.append(f"  {_flag_for(_row[0])} {html_mod.escape(str(_country_name(_row[0])))} "
                           f"\u2014 {len(_row[2])}")
         _mk = types.InlineKeyboardMarkup(row_width=1)
+        _mk.add(ibtn("\U0001F4C4 Manage files", callback_data=f"admin_folder_files|{_fkey}",
+                     style="primary", icon="file"))
         _mk.add(ibtn("View Stock", callback_data=f"stock_get|{_fkey}", style="success", icon="eye"))
         _mk.add(ibtn("Delete Folder", callback_data=f"admin_del_folder|{_fkey}", style="danger", icon="trash"))
         _mk.add(ibtn("Back", callback_data="admin_combos", style="primary", icon="back"))
         bot.edit_message_text("\n".join(_lines), chat_id=chat_id, message_id=msg_id,
                                 parse_mode="HTML", reply_markup=_mk)
+        return
+
+    if data.startswith("admin_folder_files|"):
+        _scope = resolve_stock_scope(data.split("|", 1)[1])
+        if not _scope or _scope[0] != "folder":
+            bot.answer_callback_query(call.id, "\u274c Folder not found.", show_alert=True)
+            return
+        show_folder_files(chat_id, msg_id, _scope[1])
         return
 
     if data.startswith("admin_del_folder|"):
@@ -10057,10 +11319,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         return
 
     if data == "admin_add_combo_txt":
-        set_state(chat_id, "waiting_combo_file")
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-        bot.edit_message_text("📤 <b>Add Combo</b>\n\nSend a .txt file with numbers (one per line).", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        show_upload_home(chat_id, msg_id)
         return
 
     if data.startswith("admin_view_combo|"):
@@ -11468,253 +12727,6 @@ def handle_db_restore_file(message):
         parse_mode="HTML", reply_markup=markup)
 
 
-@bot.message_handler(func=lambda msg: get_state(msg) == "waiting_combo_file" and is_admin(msg.from_user.id), content_types=['document'])
-def handle_combo_file(message):
-    if not is_admin(message.from_user.id):
-        return
-    doc = message.document
-    fname = (doc.file_name or "").lower()
-    if not (fname.endswith('.txt') or fname.endswith('.csv')):
-        bot.reply_to(message, "❌ Only .txt or .csv files.", parse_mode="HTML")
-        return
-    try:
-        file = bot.get_file(doc.file_id)
-        content = bot.download_file(file.file_path).decode('utf-8', errors='replace')
-        lines = []
-        if fname.endswith('.csv'):
-            # CSV: extract phone numbers from any column. Prefer columns whose
-            # header looks like number/phone/msisdn, else longest digit run per row.
-            import csv as _csv, io as _io
-            rows = list(_csv.reader(_io.StringIO(content)))
-            if rows:
-                header = [h.strip().lower() for h in rows[0]]
-                num_col = None
-                for i, h in enumerate(header):
-                    if any(k in h for k in ('number', 'phone', 'msisdn', 'num')):
-                        num_col = i
-                        break
-                for row in rows[1:]:
-                    if not row:
-                        continue
-                    val = ""
-                    if num_col is not None and num_col < len(row):
-                        val = row[num_col]
-                    else:
-                        # fallback: pick the cell with the most digits
-                        best = ""
-                        for cell in row:
-                            d = re.sub(r'\D', '', cell)
-                            if len(d) > len(best):
-                                best = d
-                        val = best
-                    d = re.sub(r'\D', '', val)
-                    if d and len(d) >= 5:
-                        lines.append(d)
-            lines = list(dict.fromkeys(lines))  # dedupe preserving order
-        else:
-            lines = [l.strip() for l in content.splitlines() if l.strip()]
-        if not lines:
-            bot.reply_to(message, "❌ Empty file.", parse_mode="HTML")
-            return
-        # Group by country so a single folder can hold several countries at once.
-        groups, skipped = {}, 0
-        for raw_num in lines:
-            digits = clean_number(raw_num)
-            if not digits:
-                continue
-            cc = detect_country_from_number(digits)
-            if not cc:
-                skipped += 1
-                continue
-            groups.setdefault(cc, []).append(digits)
-        if not groups:
-            bot.reply_to(message, "❌ Could not determine country for any number.",
-                         parse_mode="HTML")
-            return
-        state = {"combo_groups": groups, "combo_numbers": lines,
-                 "combo_country": next(iter(groups)), "combo_skipped": skipped,
-                 "step": "choose_folder"}
-        set_state(message.chat.id, state)
-        set_state(message.from_user.id, state)
-        _show_folder_picker(message.chat.id, None, state)
-    except Exception as e:
-        bot.reply_to(message, f"❌ Error: {e}", parse_mode="HTML")
-        clear_state(message)
-
-
-def combo_app_selection(call):
-    app = call.data.split("|")[1]
-    state = _state_for(call)
-    if not state or state.get("step") != "choose_app":
-        bot.answer_callback_query(call.id, "❌ No pending combo.", show_alert=True)
-        return
-    cc = state.get("combo_country")
-    lines = state.get("combo_numbers")
-    if not cc or not lines:
-        bot.answer_callback_query(call.id, "❌ Missing combo data.", show_alert=True)
-        return
-    # Ask admin for the price per OTP before saving
-    state["selected_app"] = app
-    state["step"] = "choose_price"
-    set_state(call.message.chat.id, state)
-    set_state(call.from_user.id, state)
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip",
-                    style="primary", icon="dollar"))
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-    bot.edit_message_text(
-        f"{pe('fire', chr(0x1F525))} <b>APP SELECTED:</b> {html_mod.escape(str(app))}\n\n"
-        f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP:</b>\n"
-        "Send the price per OTP for this combo (e.g. <code>0.01</code>):",
-        chat_id=call.message.chat.id, message_id=call.message.message_id,
-        parse_mode="HTML", reply_markup=markup)
-
-def combo_app_custom_selection(call):
-    """FIXED: Custom app name entry with fire premium emoji."""
-    state = user_states.get(call.message.chat.id) or user_states.get(call.from_user.id, {})
-    if not state or state.get("step") != "choose_app":
-        bot.answer_callback_query(call.id, "❌ No pending combo.", show_alert=True)
-        return
-    state["step"] = "custom_app_name"
-    set_state(call.message.chat.id, state)
-    set_state(call.from_user.id, state)
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-    bot.edit_message_text(f"{pe('fire', '🔥')} <b>CUSTOM APP</b> {pe('fire', '🔥')}\n\n"
-                          f"Type the custom app name for this combo\n"
-                          f"(e.g. <code>MegaPari</code>, <code>SportyBet</code>):",
-                          call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
-
-def combo_price_callbacks(call):
-    """FIXED: Skip/cancel the price prompt for combo upload."""
-    state = user_states.get(call.message.chat.id) or user_states.get(call.from_user.id, {})
-    if not state or state.get("step") != "choose_price":
-        bot.answer_callback_query(call.id, "❌ No pending combo.", show_alert=True)
-        return
-    app = state.get("selected_app", "WhatsApp")
-    cc = state.get("combo_country")
-    lines = state.get("combo_numbers", [])
-    if call.data == "combo_price_skip":
-        _finish_combo_save(call, cc, lines, app, None)
-    else:
-        clear_state(call.message)
-        bot.edit_message_text(f"{pe('cross', '❌')} Combo upload cancelled.",
-                              call.message.chat.id, call.message.message_id, parse_mode="HTML")
-
-
-def _finish_combo_save(update, cc, lines, app, price, folder_name=None, groups=None):
-    """Save every country group under one folder, then broadcast a single card."""
-    state = _state_for(update)
-    if groups is None:
-        groups = state.get("combo_groups") or None
-    if folder_name is None:
-        folder_name = state.get("folder_name")
-
-    if groups:
-        for gcc, nums in groups.items():
-            save_combo(gcc, nums, app_name=app, broadcast=False, price_per_otp=price,
-                       folder_name=folder_name, prefix=detect_prefix(nums))
-        broadcast_stock_update(
-            next(iter(groups)), app, sum(len(v) for v in groups.values()),
-            numbers=None, price=price, folder_name=folder_name, groups=groups)
-    else:
-        save_combo(cc, lines, app_name=app, broadcast=True, price_per_otp=price,
-                   folder_name=folder_name)
-
-    src = getattr(update, "message", None) or update
-    chat_id = src.chat.id
-    msg_id = src.message_id
-    total = sum(len(v) for v in groups.values()) if groups else len(lines or [])
-    n_countries = len(groups) if groups else 1
-    price_txt = f"${price:.4f}" if price is not None else f"${get_otp_price():.4f} (global)"
-    confirm = (
-        f"{pe('fire', chr(0x1F525))} <b>COMBO UPLOADED!</b> {pe('fire', chr(0x1F525))}\n\n"
-        f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> {html_mod.escape(str(folder_name or 'No folder'))}\n"
-        f"{app_emoji_html(app)} <b>App:</b> {html_mod.escape(str(app))}\n"
-        f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {n_countries}\n"
-        f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total}\n"
-        f"{pe('dollar', chr(0x1F4B5))} <b>Price/OTP:</b> {price_txt}\n\n"
-        f"{pe('checkmark', chr(0x2705))} Broadcast sent to all users.")
-    try:
-        bot.edit_message_text(confirm, chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
-    except Exception:
-        bot.send_message(chat_id, confirm, parse_mode="HTML")
-    clear_state(src)
-    try:
-        handle_admin_callback(update, "admin_combos", chat_id, msg_id)
-    except Exception:
-        pass
-
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
-                     and get_state(msg).get("step") == "folder_name"
-                     and is_admin(msg.from_user.id))
-def combo_folder_name_handler(message):
-    """Admin typed a new folder name."""
-    state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
-        clear_state(message)
-        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
-        return
-    name = (message.text or "").strip().replace("|", "/")[:40]
-    if len(name.encode("utf-8")) > 50:
-        bot.reply_to(message,
-                     f"{pe('cross', chr(0x274C))} That name is too long for the buttons "
-                     f"\u2014 keep it shorter. Send again:", parse_mode="HTML")
-        return
-    if not name:
-        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Folder name cannot be empty. Send again:",
-                     parse_mode="HTML")
-        return
-    state["folder_name"] = name
-    state["step"] = "choose_app"
-    set_state(message.chat.id, state)
-    set_state(message.from_user.id, state)
-    _show_app_picker(message.chat.id, None, state)
-
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("step") == "choose_price" and is_admin(msg.from_user.id))
-def combo_price_handler(message):
-    """FIXED: Admin sets price per OTP for the uploaded combo."""
-    state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
-        clear_state(message)
-        bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
-        return
-    try:
-        price = float(message.text.strip().replace("$", ""))
-        if price < 0:
-            raise ValueError
-    except ValueError:
-        bot.reply_to(message, f"{pe('cross', '❌')} Invalid price. Send a number like <code>0.01</code>:", parse_mode="HTML")
-        return
-    app = state.get("selected_app", "WhatsApp")
-    cc = state.get("combo_country")
-    lines = state.get("combo_numbers", [])
-    _finish_combo_save(message, cc, lines, app, price)
-
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("step") == "custom_app_name" and is_admin(msg.from_user.id))
-def combo_custom_app_handler(message):
-    """FIXED: Custom app name typed by admin, saved with fire premium emoji."""
-    state = get_state(message)
-    if message.text and message.text.strip() == "/cancel":
-        clear_state(message)
-        bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
-        return
-    app = message.text.strip()[:32]
-    if not app:
-        bot.reply_to(message, f"{pe('cross', '❌')} App name cannot be empty. Try again:", parse_mode="HTML")
-        return
-    state["selected_app"] = app
-    state["step"] = "choose_price"
-    set_state(message.chat.id, state)
-    set_state(message.from_user.id, state)
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip", style="primary", icon="dollar"))
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-    bot.reply_to(message, f"{pe('fire', '🔥')} <b>APP:</b> {app}\n\n"
-                          f"{pe('dollar', '💰')} <b>PRICE PER OTP:</b>\n"
-                          f"Send the price per OTP for this combo (e.g. <code>0.01</code>):",
-                 parse_mode="HTML", reply_markup=markup)
-
 def admin_reject_reason_step(message):
     # User-keyed store: survives any other callback clearing the chat state.
     req_id = _PENDING_REJECT.pop(message.from_user.id, None)
@@ -11975,27 +12987,25 @@ def add_nums_numbers_handler(message):
     if not nums:
         bot.reply_to(message, "❌ No valid numbers.", parse_mode="HTML")
         return
-    # Ask for the price per OTP so these numbers pay the same custom rate a
-    # file upload does, instead of silently dropping back to the global price.
-    state = {"combo_country": cc, "combo_numbers": nums,
-             "selected_app": "WhatsApp", "step": "choose_price"}
-    set_state(message.chat.id, state)
-    set_state(message.from_user.id, state)
-    iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
-    flag_html = flag_emoji_html(iso)
-    name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip",
-                    style="primary", icon="dollar"))
-    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
+    # Manual numbers go through the same wizard as an uploaded .txt, so they get
+    # an app, a price and a prefix instead of falling back to the global rate.
+    ok, folder_name = create_folder("Manual", message.from_user.id)
+    if not ok:
+        folder_name = "Manual"
+    pending = {"folder": folder_name,
+               "file_name": f"manual {len(nums)} numbers",
+               "groups": {cc: nums}, "skipped": 0,
+               "app": "WhatsApp", "price": None, "prefix": detect_prefix(nums)}
+    state = {"up_pending": pending, "step": "up_app"}
+    _up_store(message.chat.id, message.from_user.id, state)
     bot.reply_to(message,
-                 f"{pe('archive', '📦')} <b>NUMBERS QUEUED</b>\n\n"
-                 f"{flag_html} <b>Country:</b> {html_mod.escape(str(name))}\n"
-                 f"{pe('stats', '📊')} <b>Count:</b> {len(nums)}\n"
-                 f"{pe('dollar', '💰')} Send the <b>price per OTP</b> for these numbers "
-                 f"(e.g. <code>0.01</code>), or skip for the global default "
-                 f"(${get_otp_price():.4f}).",
-                 parse_mode="HTML", reply_markup=markup)
+                 f"{pe('archive', chr(0x1F4E6))} <b>NUMBERS QUEUED</b>\n\n"
+                 f"{_flag_for(cc)} <b>Country:</b> "
+                 f"{html_mod.escape(str(_country_name(cc)))}\n"
+                 f"{pe('stats', chr(0x1F4CA))} <b>Count:</b> {len(nums)}\n"
+                 f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> Manual",
+                 parse_mode="HTML")
+    show_upload_apps(message.chat.id, None, state)
 
 # ---- Traffic rate management ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_traffic_rate" and is_admin(msg.from_user.id))
