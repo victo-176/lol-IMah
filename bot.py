@@ -29,7 +29,7 @@ import uuid
 import copy
 import shutil
 import html as html_mod
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import defaultdict
 
 import telebot
@@ -189,6 +189,99 @@ def _get_conn():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+def get_balance(user_id):
+    """Current balance read by column name (never by tuple index)."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        row = conn.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
+                           (user_id,)).fetchone()
+        return float(row[0] or 0) if row else 0.0
+    finally:
+        conn.close()
+
+def debit_user_balance(user_id, amount, reason="debit", note=None):
+    """Atomically subtract `amount` from a balance, refusing to go negative.
+
+    Returns (ok, new_balance). The check and the subtraction are one guarded
+    UPDATE so two debits racing each other cannot both pass the check.
+    """
+    try:
+        amount = float(amount or 0)
+    except (TypeError, ValueError):
+        return False, get_balance(user_id)
+    if amount < 0:
+        return False, get_balance(user_id)
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE users SET balance = COALESCE(balance, 0) - ? "
+                      "WHERE user_id = ? AND COALESCE(balance, 0) >= ?",
+                      (amount, user_id, amount))
+            if c.rowcount == 0:
+                conn.rollback()
+                return False, get_balance(user_id)
+            conn.commit()
+            row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
+                            (user_id,)).fetchone()
+            new_bal = float(row[0]) if row else 0.0
+            try:
+                c.execute(
+                    "INSERT INTO balance_ledger "
+                    "(user_id, amount, balance_after, reason, number, service, otp, timestamp) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, -amount, new_bal, reason, None, None, note,
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+            except Exception as ledger_err:
+                logger.warning(f"balance ledger write failed: {ledger_err}")
+            return True, new_bal
+        finally:
+            conn.close()
+
+def credit_user_balance(user_id, amount, reason="otp", number=None,
+                        service=None, otp=None):
+    """Atomically add `amount` to a user's balance and log it to the ledger.
+
+    This replaces a read-add-write sequence. That pattern silently lost money:
+    two OTPs landing at the same moment both read the same starting balance,
+    both added their price, and the second write erased the first credit. It
+    also read balance as `user[10]`, which breaks the moment the users table
+    gains or reorders a column. A single UPDATE ... SET balance = balance + ?
+    lets SQLite do the arithmetic under its own lock, so concurrent credits
+    always accumulate, and the balance is read back by name afterwards.
+    """
+    try:
+        amount = float(amount or 0)
+    except (TypeError, ValueError):
+        amount = 0.0
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE users SET balance = COALESCE(balance, 0) + ? WHERE user_id = ?",
+                      (amount, user_id))
+            conn.commit()
+            row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
+                            (user_id,)).fetchone()
+            new_bal = float(row[0]) if row else amount
+            try:
+                c.execute(
+                    "INSERT INTO balance_ledger "
+                    "(user_id, amount, balance_after, reason, number, service, otp, timestamp) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, amount, new_bal, reason, str(number) if number else None,
+                     str(service) if service else None, str(otp) if otp else None,
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+            except Exception as ledger_err:
+                # A ledger hiccup must never cost the user their credit.
+                logger.warning(f"balance ledger write failed: {ledger_err}")
+            return new_bal
+        finally:
+            conn.close()
+
 
 # =========================== LOGGING ===========================
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
@@ -664,6 +757,10 @@ if _LOGGED:
     logger.info("Premium emoji id resolutions: %s", " | ".join(sorted(_LOGGED)))
 
 _TG_EMOJI_ANY = re.compile(r'<tg-emoji emoji-id="\d+">.*?</tg-emoji>', re.S)
+# <pre>...</pre> is stashed verbatim by premiumize(): Telegram rejects
+# nested entities inside preformatted blocks.
+_PRE_BLOCK_RE = re.compile(r"<pre[^>]*>.*?</pre>", re.S | re.I)
+
 _STASH_OPEN = "\ue000"
 _STASH_CLOSE = "\ue001"
 _HTML_MODES = {"HTML", "HTML_4", "html", "html4"}
@@ -681,8 +778,16 @@ def premiumize(text, force=False):
         return text
     stash = None
     work = text
-    if "<tg-emoji" in work:
+    # <pre> blocks are verbatim: Telegram rejects nested entities inside them,
+    # so stash the whole block before any emoji upgrade runs.
+    if "<pre" in work:
         stash = []
+        def _keep_pre(m):
+            stash.append(m.group(0))
+            return f"{_STASH_OPEN}{len(stash) - 1}{_STASH_CLOSE}"
+        work = _PRE_BLOCK_RE.sub(_keep_pre, work)
+    if "<tg-emoji" in work:
+        stash = stash if stash is not None else []
         def _keep(m):
             stash.append(m.group(0))
             return f"{_STASH_OPEN}{len(stash) - 1}{_STASH_CLOSE}"
@@ -1115,6 +1220,16 @@ def init_db():
             count INTEGER DEFAULT 1,
             UNIQUE(app_name, country)
         )''')
+        # Rolling traffic events: traffic_log stays the lifetime counter, this
+        # table keeps the raw hits so the Traffic screen can show only the
+        # last hour and age the rest out instead of growing forever.
+        c.execute('''CREATE TABLE IF NOT EXISTS traffic_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_name TEXT,
+            country TEXT,
+            ts INTEGER NOT NULL
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_traffic_events_ts ON traffic_events(ts)")
         c.execute('''CREATE TABLE IF NOT EXISTS withdrawal_requests (
             id TEXT PRIMARY KEY,
             user_id INTEGER,
@@ -1262,6 +1377,23 @@ def init_db():
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('cooldown', '60')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('num_per_request', '1')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_price', '0.006')")
+        # OTP card format knobs (Admin Panel -> OTP Card)
+        for _k, _v in (
+            ('otp_card_on', '1'),
+            ('otp_card_header', 'Matrixx'),
+            ('otp_card_lang', 'EN'),
+            ('otp_card_show_app', '1'),
+            ('otp_card_show_number', '1'),
+            ('otp_card_show_time', '1'),
+            ('otp_card_mask', 'default'),
+            ('otp_card_copy', '1'),
+            ('otp_card_money', '1'),
+            ('otp_card_full_sms', '1'),
+            ('otp_card_box_premium', '0'),
+            ('otp_card_botlink', '0'),
+            ('traffic_window_minutes', '60'),
+        ):
+            c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)", (_k, _v))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('maintenance', '0')")
         # Ensure no duplicate numbers across users (migration for existing DBs)
         try:
@@ -1299,6 +1431,22 @@ def init_db():
         if "remove_cc" not in user_cols:
             c.execute("ALTER TABLE users ADD COLUMN remove_cc INTEGER DEFAULT 0")
 
+        # Every balance movement is recorded here so a user can always see
+        # exactly which OTP paid what, and support can reconcile a dispute
+        # instead of guessing whether a credit went through.
+        c.execute('''CREATE TABLE IF NOT EXISTS balance_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            balance_after REAL,
+            reason TEXT,
+            number TEXT,
+            service TEXT,
+            otp TEXT,
+            timestamp TEXT
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON balance_ledger(user_id, id)")
+
         # === Startup health check: verify all tables exist ===
         required_tables = [
             'users', 'combos', 'otp_logs', 'referrals', 'withdrawals',
@@ -1307,7 +1455,7 @@ def init_db():
             'balances', 'leaderboard', 'traffic_log', 'withdrawal_requests',
             'otp_counts', 'seen_otps', 'sms_panels',
             'broadcasts', 'admin_logs', 'group_settings',
-            'number_history', 'blacklist', 'bulk_operations'
+            'number_history', 'blacklist', 'bulk_operations', 'balance_ledger'
         ]
         existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for table in required_tables:
@@ -2196,15 +2344,20 @@ def get_all_combos():
     return rows
 
 def delete_combo(country_code, combo_index=None):
+    # The connection was opened and the lock released before the DELETE ran,
+    # so the statement executed against a cursor nobody was guarding and the
+    # handle was leaked when anything failed. Keep it all inside one lock.
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
-    if combo_index:
-        c.execute("DELETE FROM combos WHERE country_code=? AND combo_index=?", (country_code, combo_index))
-    else:
-        c.execute("DELETE FROM combos WHERE country_code=?", (country_code,))
-    conn.commit()
-    conn.close()
+        try:
+            c = conn.cursor()
+            if combo_index:
+                c.execute("DELETE FROM combos WHERE country_code=? AND combo_index=?", (country_code, combo_index))
+            else:
+                c.execute("DELETE FROM combos WHERE country_code=?", (country_code,))
+            conn.commit()
+        finally:
+            conn.close()
 
 def get_available_numbers(country_code, combo_index=1, user_id=None):
     all_numbers = get_combo(country_code, combo_index, user_id)
@@ -2278,16 +2431,39 @@ def get_total_otp_count():
     c.execute("SELECT COUNT(*) FROM otp_logs")
     return c.fetchone()[0] or 0
 
-def log_traffic(app_name, country):
-    """Record one received OTP against its app+country for the Traffic screen.
+# Rolling window for the Traffic screen: only OTPs received inside the
+# window are shown; anything older ages out on the next insert.
+TRAFFIC_WINDOW_SECONDS = 3600
 
-    The traffic_log row is keyed by 'app|country' and just counts upwards, so
-    the Traffic view can show per-app/per-country volume, each one's share of
-    all traffic, and a High/Medium/Low/Poor grade.
+def _traffic_window_seconds():
+    """Window length for the Traffic screen (admin-adjustable, in minutes)."""
+    try:
+        mins = float(get_setting('traffic_window_minutes') or 60)
+    except (TypeError, ValueError):
+        mins = 60.0
+    if mins <= 0:
+        mins = 60.0
+    return int(mins * 60)
+
+def _prune_traffic_events(c, window=None):
+    """Drop traffic events that fell out of the rolling window."""
+    try:
+        cutoff = int(time.time()) - int(window or _traffic_window_seconds())
+        c.execute("DELETE FROM traffic_events WHERE ts < ?", (cutoff,))
+    except Exception as e:
+        logger.debug(f"traffic prune skipped: {e}")
+
+def log_traffic(app_name, country):
+    """Record one received OTP for the rolling Traffic screen.
+
+    Two writes on purpose: `traffic_log` is the lifetime counter keyed by
+    (app_name, country), and `traffic_events` keeps the individual hits so
+    the Traffic view can show only the last hour. Rows older than the window
+    are deleted on every insert, so the table stays small no matter how much
+    traffic comes through.
     """
     app = (str(app_name or "Unknown").strip() or "Unknown")
     ctry = (str(country or "Unknown").strip() or "Unknown")
-    _prune_stale_traffic(_db_lock)
     try:
         with _db_lock:
             conn = _get_conn()
@@ -2295,38 +2471,36 @@ def log_traffic(app_name, country):
             c.execute("INSERT INTO traffic_log (app_name, country, count) VALUES (?, ?, 1) "
                       "ON CONFLICT(app_name, country) DO UPDATE SET count = count + 1",
                       (app, ctry))
+            c.execute("INSERT INTO traffic_events (app_name, country, ts) VALUES (?, ?, ?)",
+                      (app, ctry, int(time.time())))
+            _prune_traffic_events(c)
             conn.commit()
             conn.close()
     except Exception as e:
         logger.warning(f"log_traffic failed: {e}")
 
 def _prune_stale_traffic(lock):
-    try:
-        with lock:
-            conn = _get_conn()
-            c = conn.cursor()
-            c.execute(
-                "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
-                (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
-            )
-            conn.commit()
-            conn.close()
-    except Exception as e:
-        logger.warning(f"_prune_stale_traffic failed: {e}")
+    """No-op kept for backwards compatibility (see log_traffic)."""
+    return
 
 
 def get_traffic_rows(limit=25):
-    """Traffic rows with each entry's share of total traffic, newest-first."""
+    """Traffic rows inside the rolling window, with each entry's share."""
+    window = _traffic_window_seconds()
+    cutoff = int(time.time()) - window
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     try:
-        c.execute("SELECT app_name, country, count FROM traffic_log ORDER BY count DESC LIMIT ?", (limit,))
+        c.execute("SELECT app_name, country, COUNT(*) AS hits FROM traffic_events "
+                  "WHERE ts >= ? GROUP BY app_name, country "
+                  "ORDER BY hits DESC, app_name ASC LIMIT ?", (cutoff, limit))
         rows = c.fetchall()
-        # Share % must be of ALL logged traffic, not of the top-N slice we
-        # happen to be rendering, or the percentages are inflated.
-        c.execute("SELECT COALESCE(SUM(count), 0) FROM traffic_log")
+        # Share % is of all traffic in the window, not of the top-N slice
+        # being rendered, or the percentages get inflated.
+        c.execute("SELECT COUNT(*) FROM traffic_events WHERE ts >= ?", (cutoff,))
         total = c.fetchone()[0] or 0
-    except Exception:
+    except Exception as e:
+        logger.debug(f"get_traffic_rows error: {e}")
         rows = []
         total = 0
     conn.close()
@@ -2336,6 +2510,7 @@ def get_traffic_rows(limit=25):
         pct = (cnt / total * 100.0) if total else 0.0
         out.append((app, ctry, cnt, pct))
     return out, total
+
 
 def traffic_grade(pct):
     """Map a traffic share percentage to High / Medium / Low / Poor."""
@@ -2524,8 +2699,10 @@ def credit_referral_otp(user_id):
             c.execute("UPDATE referrals SET reward_claimed=1 WHERE referred_id=?", (user_id,))
             referrer = get_user(referrer_id)
             if referrer and not is_banned(referrer_id):
-                new_balance = (referrer[10] if len(referrer) > 10 else 0.0) + get_referral_reward()
-                c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, referrer_id))
+                # Atomic add, same transaction - no lost update if the referrer
+                # is earning from two invites at once.
+                c.execute("UPDATE users SET balance = COALESCE(balance, 0) + ? WHERE user_id = ?",
+                          (get_referral_reward(), referrer_id))
                 log_user_activity(referrer_id, "referral_reward", f"Earned ${get_referral_reward():.2f} — user {user_id} hit {get_referral_threshold()} OTPs")
                 conn.commit()
                 conn.close()
@@ -2695,32 +2872,46 @@ def approve_withdrawal(req_id, admin_id, reason=""):
     # around connect() left the balance check and both UPDATEs unprotected.
     with _db_lock:
         conn = _get_conn()
-        c = conn.cursor()
         try:
+            c = conn.cursor()
             c.execute("SELECT user_id, amount FROM withdrawal_requests WHERE id=? AND status='pending'", (req_id,))
             row = c.fetchone()
             if not row:
-                conn.close()
                 return False, "Not found"
             user_id, amount = row
-            user = get_user(user_id)
-            balance = user[10] if user and len(user) > 10 else 0.0
-            if balance < amount:
-                conn.close()
+            # Check and subtract in one statement. Reading the balance, comparing
+            # it, then writing back let two approvals of the same request (double
+            # tap on the admin button) both pass the check and both debit, so the
+            # balance went negative and the money left twice.
+            c.execute("UPDATE users SET balance = COALESCE(balance, 0) - ? "
+                      "WHERE user_id = ? AND COALESCE(balance, 0) >= ?",
+                      (amount, user_id, amount))
+            if c.rowcount == 0:
+                conn.rollback()
                 return False, "Insufficient balance"
-            new_balance = balance - amount
-            c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
             c.execute("UPDATE withdrawal_requests SET status='approved', admin_id=?, admin_reason=?, processed_at=CURRENT_TIMESTAMP WHERE id=?",
                       (admin_id, reason, req_id))
             conn.commit()
-            conn.close()
+            row2 = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id=?", (user_id,)).fetchone()
+            new_balance = float(row2[0]) if row2 else 0.0
+            try:
+                c.execute("INSERT INTO balance_ledger "
+                          "(user_id, amount, balance_after, reason, number, service, otp, timestamp) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          (user_id, -float(amount), new_balance, "withdrawal", None, None, req_id,
+                           datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+            except Exception as ledger_err:
+                logger.warning(f"withdrawal ledger write failed: {ledger_err}")
         except Exception as e:
             logger.error(f"approve_withdrawal failed: {e}")
             try:
-                conn.close()
+                conn.rollback()
             except Exception:
                 pass
             return False, "Error"
+        finally:
+            conn.close()
     log_user_activity(user_id, "withdrawal_approved", f"Amount: ${amount:.2f}")
     return True, new_balance
 
@@ -4137,20 +4328,10 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     new_balance = 0.0
     if user_id:
         try:
-            u = get_user(user_id)
-            if u:
-                cur_bal = u[10] if len(u) > 10 else 0.0
-                new_balance = cur_bal + per_otp
-            else:
-                new_balance = per_otp
-            # Use direct UPDATE to avoid overwriting other fields
-            conn = sqlite3.connect(DB_PATH)
-            c = conn.cursor()
-            c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
-            conn.commit()
-            conn.close()
+            new_balance = credit_user_balance(user_id, per_otp, reason="otp",
+                                              number=number, service=service, otp=otp)
             credit_referral_otp(user_id)
-            logger.info(f"Balance updated for {user_id}: ${new_balance}")
+            logger.info(f"Balance credited for {user_id}: +${per_otp} -> ${new_balance}")
         except Exception as bal_err:
             logger.error(f"Balance credit failed for {user_id}: {bal_err}")
 
@@ -4173,7 +4354,8 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
 
     try:
         number_link, channel_link = _otp_group_links()
-        text, kb = build_otp_group_message(number, otp, service, iso,
+        text, kb = build_otp_card(number, otp, service, iso,
+                                           sms_text=sms,
                                            number_link=number_link,
                                            channel_link=channel_link)
         send_to_telegram_group(text, otp, number, kb)
@@ -4402,6 +4584,182 @@ def _schedule_delete(chat_id, msg_id, delay=300):
         except Exception:
             pass
     threading.Thread(target=_do, daemon=True).start()
+
+
+# ===================== MATRIXX OTP CARD (group post) =====================
+# Every knob below is editable from Admin Panel -> OTP Card. The value here is
+# only the shipped default, used until the admin flips a switch.
+_OTP_CARD_DEFAULTS = {
+    'otp_card_on': '1',
+    'otp_card_header': 'Matrixx',
+    'otp_card_lang': 'EN',
+    'otp_card_show_app': '1',
+    'otp_card_show_number': '1',
+    'otp_card_show_time': '1',
+    'otp_card_mask': 'default',
+    'otp_card_copy': '1',
+    'otp_card_money': '1',
+    'otp_card_full_sms': '1',
+    'otp_card_box_premium': '0',
+    'otp_card_botlink': '0',
+    'traffic_window_minutes': '60',
+}
+
+# Cycle order for the mask-style button in the admin panel.
+_OTP_CARD_MASK_STYLES = ("default", "last4", "none")
+
+# Values extract_otp() returns when the SMS carried no usable code.
+_NO_CODE_VALUES = ('', 'N/A', 'NA', 'NOOTP', 'NO_OTP', 'NONE', 'NULL', '-', '?')
+
+def _card_setting(key):
+    """Read a card setting, falling back to the shipped default."""
+    val = get_setting(key)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return _OTP_CARD_DEFAULTS.get(key, '')
+    return val
+
+def _card_flag(key):
+    """True when a boolean card setting is switched on."""
+    return str(_card_setting(key)).strip().lower() in ('1', 'on', 'true', 'yes', 'y')
+
+def otp_mask_number(number, style='default'):
+    """Mask a number the way the OTP group card shows it.
+
+    default -> +234-<diamond>-6177 (dial code, one diamond, last 4 digits)
+    last4   -> diamonds for every digit but the last 4
+    none    -> full number with a leading +
+    """
+    raw = str(number or '').strip()
+    digits = re.sub(r'\D', '', raw)
+    if not digits:
+        return html_mod.escape(raw) if raw else 'N/A'
+    style = str(style or 'default').strip().lower()
+    if style in ('none', 'off', '0', 'show', 'full'):
+        return '+' + digits
+    last4 = digits[-4:]
+    if style in ('last4', 'short', 'min'):
+        return ('\u25c6' * max(0, len(digits) - 4)) + last4
+    # Longest dial code that prefixes the number, so +1 vs +12 can't misfire.
+    best = ''
+    for code in COUNTRY_CODES:
+        if digits.startswith(code) and len(code) > len(best):
+            best = code
+    if best and len(digits) > len(best) + 4:
+        return "+" + best + "-\u25c6-" + last4
+    if len(digits) > 4:
+        return ('\u25c6' * (len(digits) - 4)) + last4
+    return digits
+
+def _card_excerpt(text, limit=900):
+    """Plain-text SMS body, trimmed for the card."""
+    clean = re.sub(r'\s+', ' ', strip_html_tags(str(text or ''))).strip()
+    if len(clean) > limit:
+        clean = clean[:limit].rstrip() + '...'
+    return clean
+
+def _card_money(number, app_hint=None):
+    """(price, balance) for the number's owner; (None, None) when unmatched."""
+    try:
+        digits = re.sub(r'\D', '', str(number or ''))
+        if not digits:
+            return None, None
+        uid = get_user_by_number(digits)
+        if not uid:
+            return None, None
+        return resolve_otp_price(digits, app_hint=app_hint), get_balance(uid)
+    except Exception as e:
+        logger.debug(f"otp card money lookup failed: {e}")
+        return None, None
+
+def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
+                   price=None, balance=None, number_link=None, channel_link=None,
+                   app_hint=None):
+    """Build the Matrixx OTP card: boxed line, then copy / added / balance.
+
+    Falls back to the shared premium_emoji format when the card is switched
+    off, and appends the full SMS when no code could be extracted - so an
+    unparseable SMS still lands in the group instead of posting "Code: N/A".
+    """
+    if not _card_flag('otp_card_on'):
+        return build_otp_group_message(number, otp, service, iso,
+                                      number_link=number_link,
+                                      channel_link=channel_link)
+
+    otp_plain = str(otp or '').strip()
+    has_code = otp_plain.upper() not in _NO_CODE_VALUES
+    iso_v = str(iso or '').strip().upper() or 'UN'
+    svc = str(service or '').strip() or 'Unknown'
+    header = str(_card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
+    lang = str(_card_setting('otp_card_lang') or 'EN').strip().upper().lstrip('#') or 'EN'
+    mask_style = str(_card_setting('otp_card_mask') or 'default')
+
+    try:
+        flag = country_flag(number)
+    except Exception:
+        flag = ''
+
+    # --- boxed header line: VIP | flag | ISO | number | service | time | #lang
+    # Everything inside <pre> must be plain text: Telegram refuses nested
+    # entities there, so premium emoji are downgraded to their unicode glyph.
+    def _plain(v):
+        return html_mod.escape(strip_html_tags(str(v or '')))
+
+    line_parts = []
+    if _card_flag('otp_card_box_premium'):
+        line_parts.append(_plain('\U0001F525'))
+    else:
+        line_parts.append('VIP')
+    if flag:
+        line_parts.append(_plain(flag))
+    line_parts.append(html_mod.escape(iso_v))
+    if _card_flag('otp_card_show_number'):
+        line_parts.append(html_mod.escape(otp_mask_number(number, mask_style)))
+    if _card_flag('otp_card_show_app'):
+        line_parts.append(html_mod.escape(svc))
+    if _card_flag('otp_card_show_time'):
+        line_parts.append(datetime.now().strftime('%H:%M:%S'))
+    line_parts.append(html_mod.escape('#' + lang))
+    text = "<pre>" + ' '.join(p for p in line_parts if p) + "</pre>"
+
+    # --- no code in the SMS: post the whole message instead of "N/A"
+    if not has_code and _card_flag('otp_card_full_sms'):
+        body = _card_excerpt(sms_text) or 'No SMS body received.'
+        text += ("\n" + pe('warning', '\u26a0\ufe0f') + " <b>NO CODE FOUND \u2014 FULL SMS</b>\n"
+                 + "<blockquote>" + html_mod.escape(body) + "</blockquote>")
+
+    markup = types.InlineKeyboardMarkup()
+    copy_payload = otp_plain if has_code else _card_excerpt(sms_text, 256)
+    if _card_flag('otp_card_copy') and copy_payload:
+        markup.row(ibtn(iso_v + " | " + header, copy_text_str=copy_payload,
+                        style="success", icon="fire"))
+
+    if _card_flag('otp_card_money'):
+        if price is None and balance is None:
+            price, balance = _card_money(number, app_hint=app_hint or svc)
+        money_cells = []
+        try:
+            if price is not None:
+                money_cells.append(ibtn("Added +" + format(float(price), '.3f'),
+                                        callback_data="otp_card_money",
+                                        style="primary", icon="dollar"))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if balance is not None:
+                money_cells.append(ibtn("Bal " + format(float(balance), '.3f'),
+                                        callback_data="otp_card_money",
+                                        style="danger", icon="dollar"))
+        except (TypeError, ValueError):
+            pass
+        if money_cells:
+            markup.row(*money_cells)
+
+    if _card_flag('otp_card_botlink'):
+        link = channel_link or get_setting('bot_link') or ''
+        if link:
+            markup.row(ibtn("BOT", url=link, style="primary", icon="link"))
+
+    return text, markup.to_dict()
 
 
 def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
@@ -4957,8 +5315,9 @@ class ChoiceSMSForwarder:
                     cflag = country_flag(sms['country'])
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_group_message(
+                    msg, kb = build_otp_card(
                         sms.get('phone'), otp_plain, sms.get('service'), iso,
+                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -4985,20 +5344,12 @@ class ChoiceSMSForwarder:
                                     per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
                                     new_balance = 0.0
                                     try:
-                                        u = get_user(matched_user)
-                                        if u:
-                                            cur_bal = u[10] if len(u) > 10 else 0.0
-                                            new_balance = cur_bal + per_otp
-                                            _conn = sqlite3.connect(DB_PATH)
-                                            _c = _conn.cursor()
-                                            _c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, matched_user))
-                                            _conn.commit()
-                                            _conn.close()
-                                            credit_referral_otp(matched_user)
-                                            logger.info(f"Choice SMS: Balance updated for {matched_user}: ${new_balance}")
-                                        else:
-                                            # Never write a fresh balance when the row can't be read
-                                            logger.warning(f"Choice SMS: get_user({matched_user}) returned None; balance not credited")
+                                        new_balance = credit_user_balance(
+                                            matched_user, per_otp, reason="otp",
+                                            number=phone_digits, service=sms.get('service'),
+                                            otp=otp_plain)
+                                        credit_referral_otp(matched_user)
+                                        logger.info(f"Choice SMS: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
                                     except Exception as bal_err:
                                         logger.error(f"Choice SMS: Balance credit failed for {matched_user}: {bal_err}")
                                     dm_msg = (
@@ -6818,8 +7169,9 @@ class SMSPanelForwarder:
                     cflag = country_flag(sms['country'])
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_group_message(
+                    msg, kb = build_otp_card(
                         sms.get('phone'), otp_plain, sms.get('service'), iso,
+                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -6842,19 +7194,15 @@ class SMSPanelForwarder:
                             try:
                                 per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
                                 new_balance = 0.0
-                                u = get_user(matched_user)
-                                if u:
-                                    cur_bal = u[10] if len(u) > 10 else 0.0
-                                    new_balance = cur_bal + per_otp
-                                    _conn = sqlite3.connect(DB_PATH)
-                                    _c = _conn.cursor()
-                                    _c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, matched_user))
-                                    _conn.commit()
-                                    _conn.close()
+                                try:
+                                    new_balance = credit_user_balance(
+                                        matched_user, per_otp, reason="otp",
+                                        number=phone_digits, service=sms.get('service'),
+                                        otp=otp_plain)
                                     credit_referral_otp(matched_user)
-                                else:
-                                    # Never write a fresh balance when the row can't be read
-                                    logger.warning(f"Panel [{self.name}] get_user({matched_user}) returned None; balance not credited")
+                                    logger.info(f"Panel [{self.name}]: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
+                                except Exception as bal_err:
+                                    logger.error(f"Panel [{self.name}]: Balance credit failed for {matched_user}: {bal_err}")
                                 pe_fire = pe('fire', '\U0001f3c6')
                                 pe_sw = pe('settings_bw', '\u2699')
                                 pe_ph = pe('phone', '\U0001f4f1')
@@ -7423,7 +7771,9 @@ def show_traffic(chat_id):
     conn.close()
     rows, total = get_traffic_rows(25)
     text = pe('stats', '\U0001F4CA') + " <b>NETWORK TRAFFIC</b>\n\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-    text += pe('phone', '\U0001F4F1') + " <b>Total OTPs:</b> " + str(total) + "\n"
+    _win_min = _traffic_window_seconds() // 60
+    text += (pe('phone', '\U0001F4F1') + " <b>OTPs (last " + str(_win_min)
+             + " min):</b> " + str(total) + "\n")
     text += pe('stats', '\U0001F4CA') + " <b>Routes:</b> " + str(len(rows)) + "\n"
     text += "\u2501" * 19 + "\n"
     if rates:
@@ -7466,46 +7816,280 @@ def show_2fa_menu(chat_id):
     markup.add(ibtn("BACK", callback_data="nav_back", style="danger", icon="back"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
-def show_leaderboard(chat_id):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    # Rank by actual OTP counts received (otp_counts) merged with users table
-    c.execute("""
-        SELECT oc.user_id AS uid,
-               COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), CAST(oc.user_id AS TEXT)) AS name,
-               oc.count AS cnt
-        FROM otp_counts oc
-        LEFT JOIN users u ON u.user_id = oc.user_id
-        WHERE oc.count > 0
-        ORDER BY cnt DESC, uid
-        LIMIT 10
-    """)
-    rows = c.fetchall()
-    conn.close()
-    text = f"{pe('top', '🏆')} <b>LEADERBOARD</b> — TOP OTP USERS\n━━━━━━━━━━━━━━━━━━━━━\n"
-    if not rows:
-        text += "No data yet."
-    else:
+# =========================== LEADERBOARD ===========================
+_LB_PERIODS = ("day", "week", "month", "all")
+_LB_LABELS = {"day": "Daily", "week": "Weekly", "month": "Monthly", "all": "All-Time"}
+_LB_LINE = "\u2500" * 18
+
+
+def _lb_period_start(period):
+    """Lower timestamp bound for a leaderboard period (None = all time)."""
+    today = datetime.now().date()
+    if period == "week":
+        return (today - timedelta(days=6)).strftime("%Y-%m-%d 00:00:00")
+    if period == "month":
+        return (today - timedelta(days=29)).strftime("%Y-%m-%d 00:00:00")
+    if period == "all":
+        return None
+    return today.strftime("%Y-%m-%d 00:00:00")
+
+
+def _lb_period_caption(period):
+    today = datetime.now()
+    if period == "week":
+        return "%s \u2013 %s" % ((today - timedelta(days=6)).strftime("%d/%m"),
+                                  today.strftime("%d/%m/%Y"))
+    if period == "month":
+        return "%s \u2013 %s" % ((today - timedelta(days=29)).strftime("%d/%m"),
+                                  today.strftime("%d/%m/%Y"))
+    if period == "all":
+        return "all time"
+    return today.strftime("%d/%m/%Y")
+
+
+def _lb_primary_admin():
+    try:
+        admins = get_all_admins()
+    except Exception:
+        admins = []
+    return admins[0] if admins else ADMIN_ID
+
+
+def _lb_display_name(user_id):
+    """Plain name for a leaderboard row - never a tg:// link."""
+    try:
+        conn = _get_conn()
+        c = conn.cursor()
+        c.execute("SELECT first_name, username FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+        conn.close()
+    except Exception:
+        row = None
+    if row:
+        for value in row:
+            if value and str(value).strip():
+                return str(value).strip()
+    return str(user_id)
+
+
+def get_leaderboard_stats(period="day", limit=10, viewer_id=None):
+    """Rows, total and the viewer's own rank for one leaderboard period.
+
+    Unmatched OTPs are credited to the primary admin, so the admin appears as
+    a normal row under their own name (or id) instead of a special
+    "Admin (Unmatched OTPs)" label.
+    """
+    period = period if period in _LB_PERIODS else "day"
+    admin_id = _lb_primary_admin()
+    start = _lb_period_start(period)
+    where = "WHERE timestamp >= ?" if start else ""
+    args = [start] if start else []
+    grouped = []
+    try:
+        conn = _get_conn()
+        c = conn.cursor()
+        c.execute(
+            "SELECT COALESCE(assigned_to, ?) AS uid, COUNT(*) AS cnt FROM otp_logs "
+            + where + " GROUP BY uid ORDER BY cnt DESC, uid",
+            [admin_id] + args)
+        grouped = [(int(r[0]), int(r[1])) for r in c.fetchall()]
+        conn.close()
+    except Exception as e:
+        logger.warning(f"leaderboard query failed: {e}")
+        grouped = []
+    if not grouped and period == "all":
+        # Legacy installs only kept running totals in otp_counts.
         try:
-            primary_admin = get_all_admins()[0]
-        except Exception:
-            primary_admin = ADMIN_ID
-        medals = ['1⃣', '2⃣', '3⃣']
-        for i, (uid, name, cnt) in enumerate(rows, 1):
-            # Every rank is numbered: keycap medals for the podium (they show
-            # 1/2/3), plain "4." style for the rest.
-            rank = medals[i-1] if i <= 3 else f"{i}."
-            if uid == primary_admin:
-                # Unmatched OTPs are credited here; show that plainly instead
-                # of linking the admin as if they were a competing user.
-                text += f"{rank} Admin (Unmatched OTPs) — {cnt} OTPs\n"
-                continue
-            safe_name = html_mod.escape(str(name or uid))
-            text += f"{rank} <a href='tg://user?id={uid}'>{safe_name}</a> — {cnt} OTPs\n"
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute("SELECT user_id, count FROM otp_counts WHERE count > 0 "
+                      "ORDER BY count DESC, user_id")
+            grouped = [(int(r[0]), int(r[1])) for r in c.fetchall()]
+            conn.close()
+        except Exception as e:
+            logger.warning(f"leaderboard fallback failed: {e}")
+            grouped = []
+    total = sum(cnt for _uid, cnt in grouped)
+    rows = [(uid, _lb_display_name(uid), cnt) for uid, cnt in grouped[:limit]]
+    viewer = None
+    if viewer_id:
+        for idx, (uid, cnt) in enumerate(grouped, 1):
+            if uid == viewer_id:
+                viewer = (idx, cnt)
+                break
+    return rows, total, viewer
+
+
+def _lb_keyboard(period, show_refresh=True):
     markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Refresh", callback_data="refresh_leaderboard", style="success", icon="refresh"))
-    markup.add(ibtn("Close", callback_data="close_menu", style="danger", icon="cross"))
+    def style_for(p):
+        return "success" if p == period else "primary"
+    markup.row(
+        ibtn("Daily", callback_data="lb|day", style=style_for("day"), icon="calendar"),
+        ibtn("Weekly", callback_data="lb|week", style=style_for("week"), icon="chart_up"),
+    )
+    markup.row(
+        ibtn("Monthly", callback_data="lb|month", style=style_for("month"), icon="stats"),
+        ibtn("All-Time", callback_data="lb|all", style=style_for("all"), icon="stars"),
+    )
+    if show_refresh:
+        markup.add(ibtn("Refresh", callback_data="lb_refresh|" + period,
+                        style="success", icon="refresh"))
+    markup.add(ibtn("Back", callback_data="nav_back", style="danger", icon="back"))
+    return markup
+
+
+def render_leaderboard(period="day", viewer_id=None):
+    """Build the leaderboard message body (text only)."""
+    period = period if period in _LB_PERIODS else "day"
+    rows, total, viewer = get_leaderboard_stats(period, limit=10, viewer_id=viewer_id)
+    crown = pe("stars", "\U0001F451")
+    silver = pe("medal_2", "\U0001F948")
+    bronze = pe("medal_3", "\U0001F949")
+    arrow = pe("strelka_right", "\u27A1\uFE0F")
+    text = (f"{crown} <b>USER LEADERBOARD</b>\n"
+            f"<i>Who received the most OTPs?</i>\n\n"
+            f"{arrow} <b>{_LB_LABELS[period]} Leaderboard</b> ({_lb_period_caption(period)})\n"
+            f"{_LB_LINE}\n")
+    if not rows:
+        text += "<i>No OTPs received in this period yet.</i>\n"
+    else:
+        for i, (_uid, name, cnt) in enumerate(rows, 1):
+            if i == 1:
+                rank = crown
+            elif i == 2:
+                rank = silver
+            elif i == 3:
+                rank = bronze
+            else:
+                rank = f"{i:02d}."
+            text += f"{rank} {html_mod.escape(str(name))} \u2014 <b>{cnt}</b> OTPs\n"
+    text += (f"{_LB_LINE}\n"
+             f"Total OTPs: <b>{total:,}</b>\n"
+             f"Updated: <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>")
+    if viewer and viewer[0] > len(rows):
+        text += (f"\n{pe('stats', '\U0001F4CA')} Your rank: <b>#{viewer[0]}</b> "
+                 f"\u2014 {viewer[1]} OTPs")
+    return text
+
+
+def show_leaderboard(chat_id, period="day", msg_id=None, viewer_id=None):
+    period = period if period in _LB_PERIODS else "day"
+    text = render_leaderboard(period, viewer_id=viewer_id or chat_id)
+    markup = _lb_keyboard(period)
+    if msg_id:
+        try:
+            bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML",
+                                  reply_markup=markup)
+            return
+        except Exception as e:
+            # "message is not modified" is not an error worth a second message.
+            if "not modified" in str(e).lower():
+                return
+            logger.debug(f"leaderboard edit failed, sending new: {e}")
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+# =========================== BALANCE HISTORY ===========================
+def get_balance_history(user_id, limit=12):
+    """Most recent ledger entries for a user, newest first."""
+    try:
+        conn = _get_conn()
+        c = conn.cursor()
+        c.execute("SELECT amount, balance_after, reason, number, service, otp, timestamp "
+                  "FROM balance_ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                  (user_id, limit))
+        rows = c.fetchall()
+        conn.close()
+        return rows
+    except Exception as e:
+        logger.warning(f"balance history read failed: {e}")
+        return []
+
+
+def get_balance_earned_since(user_id, since):
+    try:
+        conn = _get_conn()
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(SUM(amount), 0) FROM balance_ledger "
+                  "WHERE user_id = ? AND timestamp >= ? AND amount > 0",
+                  (user_id, since))
+        val = c.fetchone()[0] or 0
+        conn.close()
+        return float(val)
+    except Exception:
+        return 0.0
+
+
+def show_balance_history(chat_id, user_id=None, msg_id=None):
+    target = int(user_id or chat_id)
+    rows = get_balance_history(target)
+    today = datetime.now().strftime("%Y-%m-%d 00:00:00")
+    today_sum = get_balance_earned_since(target, today)
+    try:
+        balance = float(get_balance(target) or 0)
+    except Exception:
+        balance = 0.0
+    head = (f"{pe('dollar', '\U0001F4B0')} <b>BALANCE HISTORY</b>\n"
+            f"{_LB_LINE}\n"
+            f"Balance: <b>${balance:.4f}</b>\n"
+            f"Earned today: <b>+${today_sum:.4f}</b>\n"
+            f"{_LB_LINE}\n")
+    body = ""
+    if not rows:
+        body = "<i>No credit history yet. Every OTP you receive shows up here.</i>"
+    else:
+        for amount, after, reason, number, service, otp, ts in rows:
+            try:
+                amount = float(amount or 0)
+            except (TypeError, ValueError):
+                amount = 0.0
+            sign = "+" if amount >= 0 else "-"
+            when = str(ts or "")[5:16]
+            label = str(service or reason or "otp")
+            tail = []
+            if number:
+                tail.append(str(number))
+            if reason and reason != "otp":
+                tail.append(str(reason).replace("_", " "))
+            suffix = (" \u00b7 " + " \u00b7 ".join(tail)) if tail else ""
+            body += (f"<code>{when}</code>  <b>{sign}${abs(amount):.4f}</b> "
+                     f"\u2192 ${float(after or 0):.4f}\n"
+                     f"    {html_mod.escape(label)}{html_mod.escape(suffix)}\n")
+    text = head + body
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Refresh", callback_data=f"bal_hist|{target}",
+                    style="success", icon="refresh"))
+    markup.add(ibtn("Back", callback_data="nav_back", style="danger", icon="back"))
+    if msg_id:
+        try:
+            bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML",
+                                  reply_markup=markup)
+            return
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
+            logger.debug(f"balance history edit failed: {e}")
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.message_handler(commands=["history", "ledger"])
+def balance_history_command(message):
+    """Show your own credit history. Admins may pass a user id: /history 12345."""
+    parts = (message.text or "").split()
+    target = None
+    if len(parts) > 1:
+        if not is_admin(message.from_user.id):
+            bot.reply_to(message, f"{pe('cross', '\u274c')} Only admins can look up another user.",
+                         parse_mode="HTML")
+            return
+        if not parts[1].isdigit():
+            bot.reply_to(message, "Usage: <code>/history</code> or <code>/history user_id</code>",
+                         parse_mode="HTML")
+            return
+        target = int(parts[1])
+    show_balance_history(message.chat.id, user_id=target)
+
 
 def show_stock_info(chat_id):
     conn = sqlite3.connect(DB_PATH)
@@ -7577,6 +8161,8 @@ def show_referrals(chat_id):
             f"{pe('dollar', '💵')} Total Earned: <b>${earned:.2f}</b>\n"
             f"{pe('info_bw', 'ℹ️')} Reward pays when an invite receives {get_referral_threshold()} OTPs")
     markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Balance History", callback_data="bal_hist|self", style="success",
+                    icon="record"))
     markup.add(ibtn("BACK", callback_data="nav_back", style="primary", icon="back"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
@@ -7885,8 +8471,20 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         show_temp_email(chat_id, user_id)
         return
 
-    if data == "refresh_leaderboard":
-        show_leaderboard(chat_id)
+    if data == "refresh_leaderboard" or data.startswith("refresh_leaderboard|"):
+        _lb_period = data.split("|", 1)[1] if "|" in data else "day"
+        show_leaderboard(chat_id, _lb_period, msg_id=msg_id)
+        return
+    if data.startswith("lb|"):
+        show_leaderboard(chat_id, data.split("|", 1)[1], msg_id=msg_id)
+        return
+    if data.startswith("lb_refresh|"):
+        show_leaderboard(chat_id, data.split("|", 1)[1], msg_id=msg_id)
+        return
+    if data.startswith("bal_hist|"):
+        _bh_arg = data.split("|", 1)[1]
+        show_balance_history(chat_id, user_id=_bh_arg if _bh_arg.isdigit() else None,
+                             msg_id=msg_id)
         return
     if data == "refresh_stock":
         show_stock_info(chat_id)
@@ -8482,6 +9080,9 @@ EDITABLE_SETTINGS = {
     'cooldown_enabled': ('Cooldown Enabled (1=on, 0=off)', 'int'),
     'rate_limit_enabled': ('Rate Limiting Enabled (1=on, 0=off)', 'int'),
     'default_otp_group': ('Default OTP Group ID', 'str'),
+    'otp_card_header': ('OTP Card Header', 'str'),
+    'otp_card_lang': ('OTP Card Language Tag', 'str'),
+    'traffic_window_minutes': ('Traffic Window (minutes)', 'int'),
     'rate_limit_per_hour': ('Rate Limit: Max Numbers/Hour', 'int'),
 }
 
@@ -9499,9 +10100,71 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn("Add Traffic Rate (%)", callback_data="admin_add_traffic_rate", style="primary", icon="stats"))
         markup.add(ibtn(f"Real-time OTP [{rt_label}]", callback_data="admin_toggle_rt_otp", style=rt_style, icon="eye"))
         markup.add(ibtn("Maintenance", callback_data="admin_toggle_maintenance", style="danger", icon="wrench"))
+        markup.add(ibtn("OTP Card", callback_data="admin_otp_card", style="success", icon="envelope"))
         markup.add(ibtn("All Settings (edit any)", callback_data="admin_all_settings", style="primary", icon="wrench"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
         bot.edit_message_text("⚙️ <b>Settings</b>", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("admin_otp_card_toggle|"):
+        _key = data.split("|", 1)[1]
+        set_setting(_key, "0" if _card_flag(_key) else "1")
+        data = "admin_otp_card"  # fall through and re-render
+
+    if data == "admin_otp_card_mask":
+        _cur = str(_card_setting('otp_card_mask') or 'default').strip().lower()
+        _idx = _OTP_CARD_MASK_STYLES.index(_cur) if _cur in _OTP_CARD_MASK_STYLES else -1
+        set_setting('otp_card_mask', _OTP_CARD_MASK_STYLES[(_idx + 1) % len(_OTP_CARD_MASK_STYLES)])
+        data = "admin_otp_card"  # fall through and re-render
+
+    if data in ("admin_otp_card_header", "admin_otp_card_lang",
+                "admin_otp_card_window"):
+        _map = {"admin_otp_card_header": "otp_card_header",
+                "admin_otp_card_lang": "otp_card_lang",
+                "admin_otp_card_window": "traffic_window_minutes"}
+        admin_edit_setting_start(call, _map[data])
+        return
+
+    if data == "admin_otp_card":
+        user_states.pop(chat_id, None)
+
+        def _toggle(label, key, icon):
+            on = _card_flag(key)
+            return ibtn(f"{label} [{'ON' if on else 'OFF'}]",
+                        callback_data=f"admin_otp_card_toggle|{key}",
+                        style="success" if on else "danger", icon=icon)
+
+        _mask = str(_card_setting('otp_card_mask') or 'default')
+        _header = str(_card_setting('otp_card_header') or 'Matrixx')
+        _lang = str(_card_setting('otp_card_lang') or 'EN')
+        _win = _traffic_window_seconds() // 60
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(_toggle("Card Format", 'otp_card_on', "envelope"))
+        markup.add(_toggle("Show Service", 'otp_card_show_app', "star"))
+        markup.add(_toggle("Show Number", 'otp_card_show_number', "phone"))
+        markup.add(_toggle("Show Time", 'otp_card_show_time', "info_bw"))
+        markup.add(ibtn(f"Mask: {_mask}", callback_data="admin_otp_card_mask",
+                        style="primary", icon="eye"))
+        markup.add(_toggle("Copy Button", 'otp_card_copy', "link"))
+        markup.add(_toggle("Added / Balance", 'otp_card_money', "dollar"))
+        markup.add(_toggle("Full SMS When No Code", 'otp_card_full_sms', "warning"))
+        markup.add(_toggle("Premium Emoji In Box", 'otp_card_box_premium', "fire"))
+        markup.add(_toggle("Bot Link Button", 'otp_card_botlink', "link"))
+        markup.add(ibtn(f"Header: {_header}", callback_data="admin_otp_card_header",
+                        style="primary", icon="star"))
+        markup.add(ibtn(f"Lang Tag: #{_lang}", callback_data="admin_otp_card_lang",
+                        style="primary", icon="link"))
+        markup.add(ibtn(f"Traffic Window: {_win} min", callback_data="admin_otp_card_window",
+                        style="primary", icon="stats"))
+        markup.add(ibtn("Back", callback_data="admin_settings", style="danger", icon="back"))
+        try:
+            bot.edit_message_text(
+                pe('envelope', '\u2709\ufe0f') + " <b>OTP CARD</b>\n" +
+                ("\u2501" * 19) + "\n"
+                "Shape of the card posted to the OTP groups. Tap a switch to flip it.",
+                chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.warning(f"admin_otp_card render: {e}")
         return
 
     if data == "admin_all_settings":
@@ -10011,6 +10674,11 @@ def handle_admin_callback(call, data, chat_id, msg_id):
     # explain instead of falling through to "Unknown action."
     if data == "fake_copy_btn":
         bot.answer_callback_query(call.id, "Press and hold the button to copy.", show_alert=True)
+        return
+
+    # Added / Bal cells on the OTP card: informational only, just clear the spinner.
+    if data == "otp_card_money":
+        bot.answer_callback_query(call.id)
         return
 
     # Handle copy OTP buttons from OTP groups
@@ -10557,13 +11225,27 @@ def add_nums_numbers_handler(message):
     if not nums:
         bot.reply_to(message, "❌ No valid numbers.", parse_mode="HTML")
         return
-    # Save with broadcast
-    save_combo(cc, nums, broadcast=True)
+    # Ask for the price per OTP so these numbers pay the same custom rate a
+    # file upload does, instead of silently dropping back to the global price.
+    state = {"combo_country": cc, "combo_numbers": nums,
+             "selected_app": "WhatsApp", "step": "choose_price"}
+    set_state(message.chat.id, state)
+    set_state(message.from_user.id, state)
     iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
     flag_html = flag_emoji_html(iso)
     name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
-    bot.reply_to(message, f"✅ Added {len(nums)} numbers to {flag_html} {name}.", parse_mode="HTML")
-    clear_state(message)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip",
+                    style="primary", icon="dollar"))
+    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
+    bot.reply_to(message,
+                 f"{pe('archive', '📦')} <b>NUMBERS QUEUED</b>\n\n"
+                 f"{flag_html} <b>Country:</b> {html_mod.escape(str(name))}\n"
+                 f"{pe('stats', '📊')} <b>Count:</b> {len(nums)}\n"
+                 f"{pe('dollar', '💰')} Send the <b>price per OTP</b> for these numbers "
+                 f"(e.g. <code>0.01</code>), or skip for the global default "
+                 f"(${get_otp_price():.4f}).",
+                 parse_mode="HTML", reply_markup=markup)
 
 # ---- Traffic rate management ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_traffic_rate" and is_admin(msg.from_user.id))
@@ -10656,8 +11338,7 @@ def admin_quick_add_bal_handler(message):
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             clear_state(message)
             return
-        new_bal = (user[10] if len(user) > 10 else 0.0) + amt
-        save_user(uid, balance=new_bal)
+        new_bal = credit_user_balance(uid, amt, reason="admin_add")
         clear_state(message)
         bot.reply_to(message, f"✅ Added ${amt:.2f} to <code>{uid}</code>. New balance: ${new_bal:.2f}", parse_mode="HTML")
         try:
@@ -10680,13 +11361,11 @@ def admin_quick_deduct_handler(message):
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             clear_state(message)
             return
-        current = user[10] if user[10] is not None else 0.0
-        if amt > current:
-            bot.reply_to(message, f"❌ User has only ${current:.2f}.", parse_mode="HTML")
+        ok, new_bal = debit_user_balance(uid, amt, reason="admin_deduct")
+        if not ok:
+            bot.reply_to(message, f"❌ User has only ${new_bal:.2f}.", parse_mode="HTML")
             clear_state(message)
             return
-        new_bal = current - amt
-        save_user(uid, balance=new_bal)
         clear_state(message)
         bot.reply_to(message, f"✅ Deducted ${amt:.2f} from <code>{uid}</code>. New balance: ${new_bal:.2f}", parse_mode="HTML")
         try:
@@ -10711,8 +11390,7 @@ def add_balance_handler(message):
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             return
-        new_bal = (user[10] if len(user) > 10 else 0.0) + amt
-        save_user(uid, balance=new_bal)
+        new_bal = credit_user_balance(uid, amt, reason="admin_add")
         bot.reply_to(message, f"✅ Added ${amt} to user {uid}. New balance: ${new_bal}", parse_mode="HTML")
         try:
             bot.send_message(uid, f"💰 <b>Balance Updated</b>\n+${amt}\nNew balance: ${new_bal}", parse_mode="HTML")
@@ -10735,12 +11413,10 @@ def deduct_balance_handler(message):
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             return
-        current = user[10] if len(user) > 10 else 0.0
-        if amt > current:
-            bot.reply_to(message, f"❌ User has only ${current:.2f}.", parse_mode="HTML")
+        ok, new_bal = debit_user_balance(uid, amt, reason="admin_deduct")
+        if not ok:
+            bot.reply_to(message, f"❌ User has only ${new_bal:.2f}.", parse_mode="HTML")
             return
-        new_bal = current - amt
-        save_user(uid, balance=new_bal)
         bot.reply_to(message, f"✅ Deducted ${amt} from user {uid}. New balance: ${new_bal}", parse_mode="HTML")
         try:
             bot.send_message(uid, f"💰 <b>Balance Updated</b>\n-${amt}\nNew balance: ${new_bal}", parse_mode="HTML")
