@@ -6,6 +6,19 @@ MATRIXX PREMIUM SMS BOT – Final Fixed Version
 - Number assignment message uses premium emojis in a clean layout
 - OTPs delivered to both user DM and groups
 - All previous fixes retained   
+
+V8 (this build):
+- DM OTP card carries CODE + money in the message body (not only buttons),
+  money is resolved before the text is built, and delivery is layered so a
+  client that rejects the inline keyboard still receives the code.
+- Panel sender fields that are really a shortcode / phone number ("12018906517")
+  are sanitised to a real app name instead of leaking into the card header.
+- Balance crediting self-heals a missing users row, so an OTP can never be
+  received without the credit landing, and a zero/unknown rate falls back to
+  the configured default instead of crediting 0.
+- "New Stock Added" broadcast is wired back to the upload flow (admin toggle
+  `stock_broadcast_on`, default on) and the admin broadcast has 429 back-off,
+  throttling and a real error report.
 """
 
 import base64
@@ -251,12 +264,34 @@ def credit_user_balance(user_id, amount, reason="otp", number=None,
         amount = float(amount or 0)
     except (TypeError, ValueError):
         amount = 0.0
+    if amount <= 0:
+        # Never credit a silent zero: an unknown/missing rate must fall back to
+        # the configured default instead of paying the user nothing.
+        try:
+            amount = float(get_otp_price() or 0.006)
+        except Exception:
+            amount = 0.006
+        logger.warning(f"credit for {user_id} had no usable amount - "
+                       f"falling back to default {amount}")
     with _db_lock:
         conn = _get_conn()
         try:
             c = conn.cursor()
+            # The rows for a number can arrive before the user ever pressed
+            # /start (or the users row was wiped). UPDATE then hit 0 rows with
+            # no error and the credit evaporated, so make sure the row exists.
+            try:
+                c.execute("INSERT OR IGNORE INTO users "
+                          "(user_id, username, first_name, last_name, balance) "
+                          "VALUES (?, '', '', '', 0)", (user_id,))
+            except Exception as row_err:
+                logger.warning(f"user row ensure failed for {user_id}: {row_err}")
             c.execute("UPDATE users SET balance = COALESCE(balance, 0) + ? WHERE user_id = ?",
                       (amount, user_id))
+            if c.rowcount == 0:
+                logger.error(f"credit hit 0 rows for user {user_id} - retrying insert")
+                c.execute("INSERT INTO users (user_id, username, first_name, last_name, balance) "
+                          "VALUES (?, '', '', '', ?)", (user_id, amount))
             conn.commit()
             row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
                             (user_id,)).fetchone()
@@ -3515,6 +3550,32 @@ def _up_finish(chat_id, msg_id, state, user_id):
     show_folder_files(chat_id, msg_id, folder, notice=notice)
     if saved:
         notify_admins_new_stock(folder, file_name)
+        _dispatch_stock_broadcast(pending, saved)
+
+
+def _dispatch_stock_broadcast(pending, saved):
+    """Push the 'New Stock Added' card to users after a successful upload.
+
+    This call site is the whole point: save_uploaded_file() only writes rows, so
+    the broadcast function existed but was never invoked - nothing ever reached
+    users. It runs in a thread so the admin's upload screen returns instantly.
+    """
+    try:
+        groups = pending.get("groups") or {}
+        app = pending.get("app") or "WhatsApp"
+        price = pending.get("price")
+        folder = pending.get("folder")
+        first_cc = list(groups.keys())[0] if groups else None
+        t = threading.Thread(
+            target=broadcast_stock_update,
+            kwargs={"country_code": first_cc, "app_name": app,
+                    "number_count": int(saved or 0), "price": price,
+                    "folder_name": folder, "groups": groups},
+            daemon=True)
+        t.start()
+        logger.info(f"[STOCK BROADCAST] dispatched for {folder} ({saved} numbers)")
+    except Exception as e:
+        logger.error(f"stock broadcast dispatch failed: {e}")
 
 
 def _up_resolve_file(call, idx):
@@ -5995,6 +6056,15 @@ logger.info(
 
 # =========================== BROADCAST STOCK UPDATE (placed after bot init) ===========================
 
+def _broadcast_enabled():
+    """Admin toggle for stock broadcasts (default: on)."""
+    try:
+        val = str(get_setting('stock_broadcast_on') or '1').strip().lower()
+    except Exception:
+        val = '1'
+    return val not in ('0', 'off', 'false', 'no', 'n', 'disabled')
+
+
 def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
                            price=None, folder_name=None, groups=None):
     """Broadcast the 'New Stock Added' card to every user.
@@ -6003,9 +6073,12 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
     the only entry point, so the list stays behind one tap.
     """
     try:
+        if not _broadcast_enabled():
+            logger.info("[STOCK BROADCAST] disabled by setting - skipped")
+            return
         if groups:
             countries = list(groups.keys())
-            total = sum(len(v) for v in groups.values())
+            total = int(number_count) if number_count else sum(len(v) for v in groups.values())
             flat = [n for v in groups.values() for n in v]
         else:
             countries = [country_code] if country_code else []
@@ -6029,14 +6102,29 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
         markup = types.InlineKeyboardMarkup()
         markup.add(ibtn("Get Numbers", callback_data=callback, style="success", icon="fire"))
         sent = failed = 0
+        first_err = ""
         for uid in get_all_users():
-            try:
-                bot.send_message(uid, card, parse_mode="HTML", reply_markup=markup)
-                sent += 1
-            except Exception as e:
-                failed += 1
-                logger.warning(f"Failed to send stock update to {uid}: {e}")
-        logger.info(f"[STOCK BROADCAST] {label} → sent={sent} failed={failed} total={total}")
+            for attempt in range(3):
+                try:
+                    bot.send_message(uid, card, parse_mode="HTML", reply_markup=markup)
+                    sent += 1
+                    break
+                except Exception as e:
+                    msg = str(e)
+                    wait = _retry_after(msg) if '429' in msg or 'retry after' in msg.lower() else 0
+                    if wait and attempt < 2:
+                        logger.warning(f"[STOCK BROADCAST] rate limited, waiting {wait}s")
+                        time.sleep(wait)
+                        continue
+                    failed += 1
+                    if not first_err:
+                        first_err = msg[:200]
+                    logger.warning(f"Failed to send stock update to {uid}: {msg[:200]}")
+                    break
+            # ~20 msg/s keeps us under Telegram's per-chat/global flood limit
+            time.sleep(0.05)
+        logger.info(f"[STOCK BROADCAST] {label} → sent={sent} failed={failed} "
+                    f"total={total}" + (f" first_error={first_err}" if first_err else ""))
     except Exception as e:
         logger.error(f"broadcast_stock_update failed: {e}")
 
@@ -6084,12 +6172,16 @@ def force_sub_markup():
 def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     otp = extract_otp(sms)
     country_name, iso, _ = get_country_info(number)
-    service = app_name if app_name else detect_service(sms)
+    raw_service = str(app_name or detect_service(sms) or "").strip()
+    # The panel's originator is sometimes just a shortcode/number - sanitise it
+    # once here so the DM card header, the price hint and the admin feed all get
+    # a real app name instead of "12018906517".
+    service = sanitize_service_label(raw_service, sms, number)
 
     # FIXED: Only filter by detect_service results, NOT by app names from
     # Ivasms originator, combos table, or admin-assigned apps
-    if not app_name and ALLOWED_SERVICES and service.lower() not in ALLOWED_SERVICES:
-        logger.info(f"Filtered by service detection: {service}")
+    if not app_name and ALLOWED_SERVICES and raw_service.lower() not in ALLOWED_SERVICES:
+        logger.info(f"Filtered by service detection: {raw_service}")
         return
     # Log the service being used for debugging
     logger.info(f"[OTP] Processing: number={number}, service={service}, app_name={app_name}")
@@ -6102,7 +6194,12 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
         logger.error(f"log_otp failed: {e}")
     # Credit user per-OTP price (combo-specific price, else global default)
     per_otp = resolve_otp_price(number, app_hint=service)
-    new_balance = 0.0
+    try:
+        if not per_otp or float(per_otp) <= 0:
+            per_otp = float(get_otp_price() or 0.006)
+    except (TypeError, ValueError):
+        per_otp = float(get_otp_price() or 0.006)
+    new_balance = None
     if user_id:
         try:
             new_balance = credit_user_balance(user_id, per_otp, reason="otp",
@@ -6426,6 +6523,67 @@ def _card_excerpt(text, limit=900):
         clean = clean[:limit].rstrip() + '...'
     return clean
 
+_JUNK_SERVICE_LABELS = {'unknown', 'none', 'null', 'nil', 'na', 'n/a', 'sms',
+                        'info', 'notify', 'notification', 'sender', '-'}
+
+_PRETTY_SERVICE_LABELS = {
+    'whatsapp': 'WhatsApp', 'facebook': 'Facebook', 'instagram': 'Instagram',
+    'telegram': 'Telegram', 'whatsappbusiness': 'WhatsApp', 'twitter': 'X',
+    'x': 'X', 'google': 'Google', 'gmail': 'Google', 'discord': 'Discord',
+    'line': 'LINE', 'viber': 'Viber', 'skype': 'Skype', 'snapchat': 'Snapchat',
+    'tiktok': 'TikTok', 'amazon': 'Amazon', 'apple': 'Apple', 'imessage': 'iMessage',
+    'microsoft': 'Microsoft', 'linkedin': 'LinkedIn', 'uber': 'Uber',
+    'airbnb': 'Airbnb', 'netflix': 'Netflix', 'spotify': 'Spotify',
+    'youtube': 'YouTube', 'github': 'GitHub', 'pinterest': 'Pinterest',
+    'paypal': 'PayPal', 'booking': 'Booking.com', 'binance': 'Binance',
+    'bybit': 'Bybit', 'okx': 'OKX', 'kucoin': 'KuCoin', 'trustwallet': 'Trust Wallet',
+    'imo': 'imo', 'wechat': 'WeChat', 'signal': 'Signal', 'truecaller': 'Truecaller',
+}
+
+
+def sanitize_service_label(raw, sms_text=None, number=None):
+    """Turn a panel's raw sender column into a readable app/service name.
+
+    Most panels put the *originator* in that column and sometimes it is only a
+    shortcode or the delivery number itself (e.g. `12018906517`). That value
+    used to be printed straight into the OTP card header, so the DM showed a
+    phone number where the app name belongs. Anything that is only digits, the
+    number itself, or an empty/placeholder word is treated as junk and replaced
+    by the brand detected in the SMS body, else a neutral "SMS".
+    """
+    label = re.sub(r'\s+', ' ', str(raw or '')).strip()
+    number_digits = re.sub(r'\D', '', str(number or ''))
+
+    # Drop long digit runs (shortcodes, sender IDs, full numbers).
+    if label:
+        digits_in_label = re.sub(r'\D', '', label)
+        if digits_in_label and len(digits_in_label) >= 5:
+            stripped = re.sub(r'\d{5,}', ' ', label)
+            stripped = stripped.strip(' -_|·:.,#')
+            label = stripped if stripped else ''
+
+    if number_digits and label and re.sub(r'\D', '', label) == number_digits:
+        label = ''
+
+    junk = (not label) or label.strip().lower() in _JUNK_SERVICE_LABELS or len(label) < 2
+
+    if junk:
+        detected = ''
+        try:
+            detected = str(detect_service(sms_text or '') or '').strip()
+        except Exception:
+            detected = ''
+        key = detected.lower().replace(' ', '')
+        if key and key not in _JUNK_SERVICE_LABELS:
+            label = _PRETTY_SERVICE_LABELS.get(key, detected.title())
+        else:
+            label = 'SMS'
+
+    if label.islower():
+        label = label[:1].upper() + label[1:]
+    return label[:24]
+
+
 def _card_money(number, app_hint=None):
     """(price, balance) for the number's owner; (None, None) when unmatched."""
     try:
@@ -6452,14 +6610,16 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     """
     if not _card_flag('otp_card_on'):
         # Card switched off: still DM the shared format rather than going silent.
-        return build_otp_group_message(number, otp, service, iso,
+        return build_otp_group_message(number, otp,
+                                       sanitize_service_label(service, sms_text, number), iso,
                                        number_link=number_link,
                                        channel_link=channel_link)
 
     otp_plain = str(otp or '').strip()
     has_code = otp_plain.upper() not in _NO_CODE_VALUES
     iso_v = str(iso or '').strip().upper() or 'UN'
-    svc = str(service or '').strip() or 'Unknown'
+    # Never let a raw shortcode/sender number masquerade as the app name.
+    svc = sanitize_service_label(service, sms_text, number)
     header = str(_card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
     lang = str(_card_setting('otp_card_lang') or 'EN').strip().upper().lstrip('#') or 'EN'
     mask_style = str(_card_setting('otp_card_mask') or 'none')
@@ -6485,6 +6645,38 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     line_parts.append(html_mod.escape('#' + lang))
     text = ' '.join(p for p in line_parts if p)
 
+    # --- money must be resolved BEFORE the text is assembled. It used to be
+    # looked up only for the buttons, so the message body had no amount at all
+    # (and a failed credit left the balance blank inside the card).
+    money_on = _card_flag('otp_card_money')
+    if money_on and (price is None or balance is None or not balance):
+        live_price, live_balance = _card_money(number, app_hint=app_hint or svc)
+        if price is None:
+            price = live_price
+        if balance is None or (not balance and live_balance is not None):
+            balance = live_balance
+
+    # --- the code lives in the BODY as well as on the copy button: clients that
+    # drop/reject the inline keyboard used to show nothing but the header line.
+    if has_code:
+        text += ("\n" + pe('key', '\U0001F511') + " <b>CODE</b>  <code>"
+                 + html_mod.escape(otp_plain) + "</code>")
+
+    money_bits = []
+    if money_on:
+        try:
+            if price is not None:
+                money_bits.append("<b>ADDED</b> +" + format(float(price), '.3f'))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if balance is not None:
+                money_bits.append("<b>BAL</b> " + format(float(balance), '.3f'))
+        except (TypeError, ValueError):
+            pass
+    if money_bits:
+        text += "\n" + pe('dollar', '\U0001F4B5') + " " + "  |  ".join(money_bits)
+
     # --- no code in the SMS: post the whole message instead of "N/A"
     if not has_code and _card_flag('otp_card_full_sms'):
         body = _card_excerpt(sms_text) or 'No SMS body received.'
@@ -6497,9 +6689,7 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
         markup.row(ibtn(iso_v + " | " + header, copy_text_str=copy_payload,
                         style="success", icon="fire"))
 
-    if _card_flag('otp_card_money'):
-        if price is None and balance is None:
-            price, balance = _card_money(number, app_hint=app_hint or svc)
+    if money_on:
         money_cells = []
         try:
             if price is not None:
@@ -6529,21 +6719,79 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     return text, kb
 
 
+def _plain_kb(kb):
+    """Same keyboard with copy_text/styles/icons removed.
+
+    Older clients and some Telethon/WhatsApp bridges reject `copy_text`, button
+    styles or custom emoji icons with a 400 and Telegram then refuses the whole
+    message - which is how a card ended up arriving with no code and no amount.
+    Plain callback/url buttons survive everywhere.
+    """
+    try:
+        rows_out = []
+        for row in (kb or {}).get("inline_keyboard") or []:
+            out_row = []
+            for b in row:
+                if not isinstance(b, dict):
+                    continue
+                label = str(b.get("text") or "").strip() or "OK"
+                nb = {"text": label}
+                if b.get("url"):
+                    nb["url"] = b["url"]
+                else:
+                    nb["callback_data"] = str(b.get("callback_data") or "noop")[:64]
+                out_row.append(nb)
+            if out_row:
+                rows_out.append(out_row)
+        return {"inline_keyboard": rows_out} if rows_out else None
+    except Exception:
+        return None
+
+
 def _send_dm_card(chat_id, text, kb=None):
-    """Send the DM OTP card; fall back to plain text if the HTML is rejected."""
+    """Send the DM OTP card, degrading step by step until it lands.
+
+    Order of attempts:
+      1. HTML + full keyboard (copy button, styles, premium icons)
+      2. HTML + simplified keyboard
+      3. plain text + full keyboard
+      4. plain text + simplified keyboard
+      5. plain text, no keyboard at all
+    The code and the money are printed in the message body too, so even the last
+    attempt still delivers what the user actually came for.
+    """
     if not text:
         return False
-    try:
-        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb,
-                         disable_web_page_preview=True)
-        return True
-    except Exception as e:
-        logger.warning(f"[DM CARD] HTML send failed for {chat_id}: {e}")
-    try:
-        bot.send_message(chat_id, strip_html_tags(text))
-        return True
-    except Exception as e:
-        logger.error(f"[DM CARD] plain send failed for {chat_id}: {e}")
+    plain = strip_html_tags(text)
+    plain_kb = _plain_kb(kb)
+    attempts = [
+        ("html+kb", "HTML", text, kb),
+        ("html+kb-plain", "HTML", text, plain_kb),
+        ("text+kb", None, plain, kb),
+        ("text+kb-plain", None, plain, plain_kb),
+        ("text", None, plain, None),
+    ]
+    seen = set()
+    for tag, mode, body, markup in attempts:
+        if not body:
+            continue
+        key = (mode, body, json.dumps(markup, sort_keys=True) if markup else "")
+        if key in seen:
+            continue
+        seen.add(key)
+        kwargs = {"disable_web_page_preview": True}
+        if mode:
+            kwargs["parse_mode"] = mode
+        if markup:
+            kwargs["reply_markup"] = markup
+        try:
+            bot.send_message(chat_id, body, **kwargs)
+            if tag != "html+kb":
+                logger.info(f"[DM CARD] delivered via {tag} to {chat_id}")
+            return True
+        except Exception as e:
+            logger.warning(f"[DM CARD] {tag} failed for {chat_id}: {str(e)[:200]}")
+    logger.error(f"[DM CARD] could not deliver the card to {chat_id}")
     return False
 
 
@@ -6874,7 +7122,7 @@ class ChoiceSMSForwarder:
 
         return {
             'otp': otp,
-            'service': service,
+            'service': sanitize_service_label(service, sms_val, phone),
             'phone': phone,
             'country': country,
             'full_text': sms_val[:500],
@@ -8106,7 +8354,7 @@ class SMSPanelForwarder:
                     continue
             results.append({
                 'otp': otp,
-                'service': service,
+                'service': sanitize_service_label(service, sms_val, phone),
                 'phone': phone,
                 'country': country,
                 'full_text': sms_val[:500],
@@ -8382,7 +8630,7 @@ class SMSPanelForwarder:
                 country = cname
         return {
             'otp': otp,
-            'service': service or "Unknown",
+            'service': sanitize_service_label(service, body, phone),
             'phone': phone,
             'country': country,
             'full_text': body[:500],
@@ -8771,7 +9019,7 @@ class SMSPanelForwarder:
         ts = date_val if date_val and re.match(r'\d{4}-\d{2}-\d{2}', date_val) else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         return {
             'otp': otp,
-            'service': service,
+            'service': sanitize_service_label(service, sms_val, phone),
             'phone': phone,
             'country': country,
             'full_text': sms_val[:500],
@@ -12292,9 +12540,27 @@ def handle_admin_callback(call, data, chat_id, msg_id):
     # === BROADCAST ===
     if data == "admin_broadcast":
         set_state(chat_id, "admin_broadcast_msg")
+        state_txt = "ON" if _broadcast_enabled() else "OFF"
         markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn(f"Stock Broadcast: {state_txt}",
+                        callback_data="admin_toggle_stock_broadcast",
+                        style="success" if _broadcast_enabled() else "danger",
+                        icon="archive"))
         markup.add(ibtn("Cancel", callback_data="admin_settings", style="danger", icon="back"))
-        bot.edit_message_text("📢 <b>Broadcast</b>\n\nSend <b>any message or media</b> (text, photo, video, file, voice, sticker...) to broadcast to all users:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        bot.edit_message_text(
+            "\U0001F4E2 <b>Broadcast</b>\n\nSend <b>any message or media</b> "
+            "(text, photo, video, file, voice, sticker...) to broadcast to all users:\n\n"
+            "<i>Stock Broadcast pushes the \u201cNew Stock Added\u201d card to every user "
+            "each time numbers are uploaded.</i>",
+            chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "admin_toggle_stock_broadcast":
+        now_on = _broadcast_enabled()
+        set_setting('stock_broadcast_on', '0' if now_on else '1')
+        bot.answer_callback_query(
+            call.id, f"Stock broadcast {'DISABLED' if now_on else 'ENABLED'}", show_alert=True)
+        handle_admin_callback(call, "admin_broadcast", chat_id, msg_id)
         return
 
     # === REAL-TIME OTP TOGGLE ===
@@ -13281,80 +13547,135 @@ def add_force_channel_handler(message):
 
 
 # ======================== BROADCAST ========================
+def _broadcast_send_one(uid, message, caption):
+    """Send one broadcast item to one user, with 429 back-off and a plain-text
+    retry. Returns (ok, error).
+
+    Two things this fixes: Telegram's flood limit used to kill the whole run
+    after ~30 users, and a single HTML/premium-emoji rejection used to count as
+    a failure for every remaining user instead of falling back to plain text.
+    """
+    def _send_media(send_fn, *args, use_caption=True, plain=False):
+        cap = None
+        if use_caption and caption:
+            cap = strip_html_tags(caption) if plain else caption
+        if cap:
+            send_fn(uid, *args, caption=cap, parse_mode=None if plain else "HTML")
+        else:
+            send_fn(uid, *args)
+
+    def _text(plain=False):
+        body = strip_html_tags(caption) if plain else caption
+        bot.send_message(uid, body, parse_mode=None if plain else "HTML",
+                         disable_web_page_preview=True)
+
+    senders = []
+    if message.text:
+        senders.append(lambda plain=False: _text(plain))
+    elif message.photo:
+        senders.append(lambda plain=False: _send_media(bot.send_photo, message.photo[-1].file_id, plain=plain))
+    elif message.video:
+        senders.append(lambda plain=False: _send_media(bot.send_video, message.video.file_id, plain=plain))
+    elif message.video_note:
+        senders.append(lambda plain=False: _send_media(bot.send_video_note, message.video_note.file_id, use_caption=False))
+    elif message.voice:
+        senders.append(lambda plain=False: _send_media(bot.send_voice, message.voice.file_id, plain=plain))
+    elif message.audio:
+        senders.append(lambda plain=False: _send_media(bot.send_audio, message.audio.file_id, plain=plain))
+    elif message.document:
+        senders.append(lambda plain=False: _send_media(bot.send_document, message.document.file_id, plain=plain))
+    elif message.sticker:
+        senders.append(lambda plain=False: _send_media(bot.send_sticker, message.sticker.file_id, use_caption=False))
+    elif message.animation:
+        senders.append(lambda plain=False: _send_media(bot.send_animation, message.animation.file_id, plain=plain))
+    if not senders:
+        return False, "no sendable content"
+
+    send = senders[0]
+    last = "unknown error"
+    for attempt in range(3):
+        try:
+            send()
+            return True, ""
+        except Exception as e:
+            last = str(e)[:200]
+            low = last.lower()
+            if '429' in last or 'retry after' in low or 'too many requests' in low:
+                wait = _retry_after(last)
+                logger.warning(f"[BROADCAST] 429 for {uid}, waiting {wait}s")
+                time.sleep(wait)
+                continue
+            if 'parse' in low or 'entit' in low or 'emoji' in low or 'button' in low:
+                # Markup was refused - resend the same content as plain text so
+                # the user still receives the message.
+                try:
+                    send(plain=True)
+                    return True, ""
+                except Exception as e2:
+                    last = str(e2)[:200]
+            break
+    return False, last
+
+
 @bot.message_handler(func=lambda msg: get_state(msg) == "admin_broadcast_msg" and is_admin(msg.from_user.id),
-                     content_types=['text', 'photo', 'video', 'video_note', 'voice', 'audio', 'document', 'sticker', 'animation', 'media_group'])
+                     content_types=['text', 'photo', 'video', 'video_note', 'voice', 'audio', 'document', 'sticker', 'animation'])
 def broadcast_handler(message):
-    """Admin broadcasts ANY content type (text/photo/video/file/etc) to all users."""
+    """Admin broadcasts ANY content type (text/photo/video/file/etc) to all users.
+
+    Rewritten so a broadcast actually reaches everyone: Telegram's flood limit
+    used to stop the loop after ~30 users and every remaining send just failed,
+    so the admin saw "Sent: 30, Failed: 400". Now every user gets up to three
+    attempts with a real retry_after wait, sends are throttled, and the report
+    carries the first genuine error instead of only a count.
+    """
     clear_state(message)
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM users WHERE is_banned=0")
-    users = c.fetchall()
-    conn.close()
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT user_id FROM users WHERE COALESCE(is_banned, 0)=0")
+        users = c.fetchall()
+        conn.close()
+    except Exception as e:
+        logger.error(f"broadcast user fetch failed: {e}")
+        users = []
     if not users:
-        bot.reply_to(message, "❌ No users to broadcast to.", parse_mode="HTML")
+        bot.reply_to(message, "\u274c No users to broadcast to.", parse_mode="HTML")
         return
+
     sent = 0
     failed = 0
-    last_err = ""
+    first_err = ""
     caption = ""
     if message.caption:
         caption = "\U0001F4E2 <b>" + html_mod.escape(message.caption) + "</b>"
     if message.text:
         caption = "\U0001F4E2 <b>" + html_mod.escape(message.text.strip()) + "</b>"
 
-    def _send_media(uid, send_fn, *args, **kwargs):
-        """Send media; only pass caption/parse_mode when a caption exists."""
-        cap = kwargs.pop("caption", None)
-        if cap:
-            send_fn(uid, *args, caption=cap, parse_mode="HTML", **kwargs)
-        else:
-            send_fn(uid, *args, **kwargs)
+    total = len(users)
+    logger.info(f"[BROADCAST] starting admin broadcast to {total} users")
 
     for (uid,) in users:
-        try:
-            ok = False
-            if message.text:
-                bot.send_message(uid, caption, parse_mode="HTML")
-                ok = True
-            elif message.photo:
-                _send_media(uid, bot.send_photo, message.photo[-1].file_id, caption=caption)
-                ok = True
-            elif message.video:
-                _send_media(uid, bot.send_video, message.video.file_id, caption=caption)
-                ok = True
-            elif message.video_note:
-                _send_media(uid, bot.send_video_note, message.video_note.file_id)
-                ok = True
-            elif message.voice:
-                _send_media(uid, bot.send_voice, message.voice.file_id, caption=caption)
-                ok = True
-            elif message.audio:
-                _send_media(uid, bot.send_audio, message.audio.file_id, caption=caption)
-                ok = True
-            elif message.document:
-                _send_media(uid, bot.send_document, message.document.file_id, caption=caption)
-                ok = True
-            elif message.sticker:
-                _send_media(uid, bot.send_sticker, message.sticker.file_id)
-                ok = True
-            elif message.animation:
-                _send_media(uid, bot.send_animation, message.animation.file_id, caption=caption)
-                ok = True
-            if ok:
-                sent += 1
-            else:
-                failed += 1
-        except Exception as be:
+        ok, err = _broadcast_send_one(uid, message, caption)
+        if ok:
+            sent += 1
+        else:
             failed += 1
-            last_err = str(be)[:100]
-    bot.reply_to(
-        message,
-        pe('checkmark', '✅') + " <b>Broadcast Sent!</b>\n\n"
-        f"Sent: {sent} users\n"
-        f"Failed: {failed}" + (f"\nLast error: <code>{html_mod.escape(last_err)}</code>" if last_err else ""),
-        parse_mode="HTML"
-    )
+            if not first_err and err:
+                first_err = err
+            logger.warning(f"[BROADCAST] user {uid} failed: {err}")
+        # Throttle: Telegram allows ~30 messages/second across the bot.
+        time.sleep(0.05)
+
+    logger.info(f"[BROADCAST] done sent={sent} failed={failed} total={total} "
+                f"first_error={first_err}")
+    report = (pe('checkmark', '\u2705') + " <b>Broadcast Finished</b>\n\n"
+              f"Delivered: <b>{sent}</b>/{total}\n"
+              f"Failed: <b>{failed}</b>")
+    if first_err:
+        report += f"\nFirst error: <code>{html_mod.escape(first_err)}</code>"
+        if 'blocked' in first_err.lower() or 'chat not found' in first_err.lower():
+            report += "\n<i>Those users blocked the bot or never started it.</i>"
+    bot.reply_to(message, report, parse_mode="HTML")
 
 
 # ======================== SMS PANEL ADD HANDLERS ========================
