@@ -1385,7 +1385,7 @@ def init_db():
             ('otp_card_show_app', '1'),
             ('otp_card_show_number', '1'),
             ('otp_card_show_time', '1'),
-            ('otp_card_mask', 'default'),
+            ('otp_card_mask', 'none'),
             ('otp_card_copy', '1'),
             ('otp_card_money', '1'),
             ('otp_card_full_sms', '1'),
@@ -1425,6 +1425,12 @@ def init_db():
             c.execute("ALTER TABLE combos ADD COLUMN app_name TEXT DEFAULT 'WhatsApp'")
         if "price_per_otp" not in cols:
             c.execute("ALTER TABLE combos ADD COLUMN price_per_otp REAL")
+        # A folder groups rows from one OR many countries into a single stock
+        # entry; prefix is the dialling prefix the stock screen shows.
+        if "folder_name" not in cols:
+            c.execute("ALTER TABLE combos ADD COLUMN folder_name TEXT")
+        if "prefix" not in cols:
+            c.execute("ALTER TABLE combos ADD COLUMN prefix TEXT")
 
         # Add remove_cc column to users if missing
         user_cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
@@ -2312,8 +2318,14 @@ def get_combo(country_code, combo_index=1, user_id=None):
     conn.close()
     return json.loads(row[0]) if row else []
 
-def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadcast=False, price_per_otp=None):
-    """Save combo. If broadcast=True and user_id is None, notify all users & groups."""
+
+def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadcast=False,
+               price_per_otp=None, folder_name=None, prefix=None):
+    """Save combo. If broadcast=True and user_id is None, notify all users & groups.
+
+    *folder_name* groups this row with rows from other countries, so one folder
+    can hold e.g. Nigeria + Ghana + Kenya numbers as a single stock entry.
+    """
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     if user_id:
@@ -2327,13 +2339,507 @@ def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadca
         c.execute("SELECT MAX(combo_index) FROM combos WHERE country_code=?", (country_code,))
         max_index = c.fetchone()[0]
         next_index = 1 if max_index is None else max_index + 1
-        c.execute("INSERT INTO combos (country_code, combo_index, numbers, app_name, price_per_otp) VALUES (?, ?, ?, ?, ?)",
-                  (country_code, next_index, json.dumps(numbers), app_name, price_per_otp))
+        c.execute("INSERT INTO combos (country_code, combo_index, numbers, app_name, price_per_otp, folder_name, prefix) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (country_code, next_index, json.dumps(numbers), app_name, price_per_otp,
+                   (folder_name or None), (prefix or detect_prefix(numbers))))
         conn.commit()
         conn.close()
         if broadcast:
-            broadcast_stock_update(country_code, app_name, len(numbers), numbers=numbers)
+            broadcast_stock_update(country_code, app_name, len(numbers), numbers=numbers,
+                                   price=price_per_otp, folder_name=folder_name)
         return
+
+
+# =========================== STOCK FOLDERS ===========================
+# A "folder" is one stock entry that can hold numbers from several countries
+# at once. Everything below resolves a folder (or a single country/app combo)
+# to a flat list of rows so both shapes render through the same code path.
+STOCK_PAGE_SIZE = 15
+COMBO_APPS = ["WhatsApp", "Facebook", "Instagram", "Telegram", "Twitter",
+              "Google", "TikTok", "Snapchat", "PayPal"]
+
+
+def detect_prefix(numbers, min_len=4, max_len=12):
+    """Longest dialling prefix shared by every number (None when too short)."""
+    digits = [re.sub(r'\D', '', str(n or '')) for n in (numbers or [])]
+    digits = [d for d in digits if d]
+    if not digits:
+        return None
+    prefix = digits[0]
+    for d in digits[1:]:
+        i = 0
+        limit = min(len(prefix), len(d))
+        while i < limit and prefix[i] == d[i]:
+            i += 1
+        prefix = prefix[:i]
+        if len(prefix) < min_len:
+            return None
+    return prefix[:max_len] if len(prefix) >= min_len else None
+
+
+def _flag_for(cc):
+    """Premium flag for a dialling code, never raising on an unknown one."""
+    try:
+        return flag_emoji_html(COUNTRY_CODES.get(cc, (cc, "UN"))[1])
+    except Exception:
+        return "\U0001F3F3\uFE0F"
+
+
+def _country_name(cc):
+    return COUNTRY_CODES.get(cc, (str(cc), "UN"))[0]
+
+
+def get_folder_names():
+    """[(folder_name, total_numbers)] newest folder first."""
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("SELECT folder_name, numbers FROM combos "
+                          "WHERE folder_name IS NOT NULL AND TRIM(folder_name) != '' "
+                          "ORDER BY id DESC")
+                raw = c.fetchall()
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.debug(f"get_folder_names: {e}")
+        return []
+    totals, order = {}, []
+    for name, nums_json in raw:
+        if name not in totals:
+            totals[name] = 0
+            order.append(name)
+        try:
+            totals[name] += len(json.loads(nums_json))
+        except Exception:
+            pass
+    return [(n, totals[n]) for n in order]
+
+
+def get_folder_rows(folder_name):
+    """Every combo row inside a folder: [(cc, combo_index, numbers, app, price, prefix)]."""
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("SELECT country_code, combo_index, numbers, app_name, price_per_otp, prefix "
+                          "FROM combos WHERE folder_name=? ORDER BY country_code, combo_index",
+                          (folder_name,))
+                raw = c.fetchall()
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.debug(f"get_folder_rows({folder_name!r}): {e}")
+        return []
+    rows = []
+    for cc, ci, nums_json, app, price, prefix in raw:
+        try:
+            nums = json.loads(nums_json)
+        except Exception:
+            nums = []
+        rows.append((cc, ci, nums, app or "WhatsApp", price, prefix))
+    return rows
+
+
+def get_folder_summary(folder_name):
+    """Totals / price / prefix for a folder, however many countries it holds."""
+    rows = get_folder_rows(folder_name)
+    countries = []
+    for cc, _ci, nums, _app, _price, _pfx in rows:
+        if nums and cc not in countries:
+            countries.append(cc)
+    total = sum(len(r[2]) for r in rows)
+    app_name = rows[0][3] if rows else "WhatsApp"
+    price = _rows_price(rows)
+    prefix = next((r[5] for r in rows if r[5]), None) or detect_prefix(
+        [n for r in rows for n in r[2]])
+    return {"total": total, "countries": countries, "price": price,
+            "prefix": prefix, "app_name": app_name, "rows": rows}
+
+
+def _rows_price(rows):
+    """First explicit price_per_otp in the rows, else None."""
+    for r in rows or []:
+        try:
+            if r[4] is not None:
+                return float(r[4])
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _assigned_number_keys():
+    """Numbers already handed out — never offered again as free stock."""
+    used = set()
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("SELECT assigned_number FROM users "
+                          "WHERE assigned_number IS NOT NULL AND assigned_number != ''")
+                for (cell,) in c.fetchall():
+                    used.update(k for k in (_num_key(p) for p in _split_assigned(cell)) if k)
+                c.execute("SELECT DISTINCT number FROM number_history WHERE number IS NOT NULL")
+                for (n,) in c.fetchall():
+                    k = _num_key(n)
+                    if k:
+                        used.add(k)
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.debug(f"_assigned_number_keys: {e}")
+    return used
+
+
+def available_numbers_in_rows(rows):
+    """Flat [(country_code, number)] of stock nobody holds yet, in folder order."""
+    used = _assigned_number_keys()
+    out = []
+    for cc, _ci, nums, _app, _price, _pfx in rows:
+        for n in nums:
+            if _num_key(n) not in used:
+                out.append((cc, n))
+    return out
+
+
+def _folder_callback_key(folder_name):
+    """Pipe-free, 40-char-capped callback token for a folder."""
+    name = str(folder_name or "").strip().replace("|", "/")[:40]
+    return f"f:{name}"
+
+
+def resolve_stock_scope(key):
+    """'f:Name' -> ('folder', 'Name'); 'c:234|WhatsApp' -> ('country', ('234','WhatsApp'))."""
+    key = str(key or "")
+    if key.startswith("f:"):
+        name = key[2:].strip()
+        return ("folder", name) if name else None
+    if key.startswith("c:"):
+        rest = key[2:]
+        if "|" not in rest:
+            return None
+        cc, app = rest.split("|", 1)
+        if not cc:
+            return None
+        return ("country", (cc, app or "WhatsApp"))
+    return None
+
+
+def _scope_rows(scope):
+    """(rows, app_name, price, prefix, label) for a folder or country/app combo."""
+    kind, val = scope
+    if kind == "folder":
+        info = get_folder_summary(val)
+        return info["rows"], info["app_name"], info["price"], info["prefix"], val
+    cc, app = val
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("SELECT combo_index, numbers, price_per_otp, prefix FROM combos "
+                          "WHERE country_code=? AND app_name=? ORDER BY combo_index", (cc, app))
+                raw = c.fetchall()
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.debug(f"_scope_rows({scope}): {e}")
+        raw = []
+    rows = []
+    for ci, nums_json, price, prefix in raw:
+        try:
+            nums = json.loads(nums_json)
+        except Exception:
+            nums = []
+        rows.append((cc, ci, nums, app, price, prefix))
+    return (rows, app, _rows_price(rows),
+            next((r[5] for r in rows if r[5]), None) or detect_prefix([n for r in rows for n in r[2]]),
+            _country_name(cc))
+
+
+def build_stock_broadcast_card(label, app_name, total, countries, price,
+                               prefix=None, when=None):
+    """The 'New Stock Added' card.
+
+    Deliberately carries no numbers: the Get Numbers button is the only way in,
+    so the stock list stays one tap away and the card stays clean.
+    """
+    now = datetime.now()
+    when = when or now.strftime("%H:%M")
+    date_txt = now.strftime("%d %B %Y")
+    out = [
+        f"{pe('rocket', chr(0x1F680))} <b>NEW STOCK ADDED</b>",
+        "\u2501" * 13,
+        f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> {html_mod.escape(str(label or 'Stock'))}",
+        f"{app_emoji_html(app_name)} <b>App:</b> {html_mod.escape(str(app_name or 'WhatsApp'))}",
+    ]
+    if countries:
+        flags = " ".join(_flag_for(cc) for cc in countries[:6])
+        names = ", ".join(html_mod.escape(_country_name(cc)) for cc in countries[:6])
+        if len(countries) > 6:
+            names += f" +{len(countries) - 6} more"
+        out.append(f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {flags} {names}")
+    out.append(f"{pe('stats', chr(0x1F4CA))} <b>TOTAL:</b> <b>{int(total)}</b> Numbers")
+    if price is not None:
+        out.append(f"{pe('dollar', chr(0x1F4B5))} <b>OTP Rate:</b> <code>{float(price):.4f} $</code> / OTP")
+    if prefix:
+        out.append(f"{pe('num', chr(0x1F522))} <b>Prefix:</b> <code>{html_mod.escape(str(prefix))}</code>")
+    out.append(f"{pe('pin', chr(0x1F4CC))} <b>Time:</b> <code>{when}</code>")
+    out.append("\u2501" * 13)
+    out.append(f"<i>{date_txt}</i>")
+    return "\n".join(out)
+
+
+def _stock_scope_label(key):
+    scope = resolve_stock_scope(key)
+    if not scope:
+        return "Stock"
+    kind, val = scope
+    return val if kind == "folder" else _country_name(val[0])
+
+
+def show_folder_stock(chat_id, msg_id, key, page=0, cc_filter=None):
+    """Stock list screen — the only place numbers are handed out."""
+    scope = resolve_stock_scope(key)
+    if not scope:
+        bot.edit_message_text(
+            f"{pe('cross', chr(0x274C))} This stock entry no longer exists.",
+            chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
+        return
+    rows, app_name, price, prefix, label = _scope_rows(scope)
+    if not rows:
+        bot.edit_message_text(
+            f"{pe('cross', chr(0x274C))} <b>{html_mod.escape(str(label))}</b> is out of stock.",
+            chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
+        return
+
+    avail = available_numbers_in_rows(rows)
+    if cc_filter:
+        avail = [a for a in avail if a[0] == cc_filter]
+    total = sum(len(r[2]) for r in rows)
+    pages = max(1, (len(avail) + STOCK_PAGE_SIZE - 1) // STOCK_PAGE_SIZE)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, pages - 1))
+    chunk = avail[page * STOCK_PAGE_SIZE:(page + 1) * STOCK_PAGE_SIZE]
+
+    countries = []
+    for cc, _n in (avail or [(r[0], None) for r in rows]):
+        if cc not in countries:
+            countries.append(cc)
+    if cc_filter and cc_filter in countries:
+        countries = [cc_filter] + [c for c in countries if c != cc_filter]
+
+    head = [f"{pe('gift', chr(0x1F381))} <b>{html_mod.escape(str(label))}</b>"
+            f"  <code>{datetime.now().strftime('%H:%M')}</code>",
+            "\u2501" * 13,
+            f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> "
+            + " ".join(_flag_for(cc) for cc in countries[:6])]
+    if prefix:
+        head.append(f"{pe('num', chr(0x1F522))} <b>Prefix:</b> <code>{html_mod.escape(str(prefix))}</code>")
+    shown_price = price if price is not None else get_otp_price()
+    suffix = "" if price is not None else " (default)"
+    head.append(f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> <code>{float(shown_price):.4f} $ / OTP</code>{suffix}")
+    head.append(f"{pe('stats', chr(0x1F4CA))} <b>Available:</b> <b>{len(avail)}</b> / {total}")
+    head.append("\u2501" * 13)
+    if not chunk:
+        head.append(f"{pe('warning_yellow', chr(0x26A0))} No free numbers in this selection right now.")
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    remove_cc = get_remove_cc(chat_id)
+    for cc, num in chunk:
+        shown = _strip_cc(num, cc) if remove_cc else f"+{num}"
+        markup.add(ibtn(shown, copy_text_str=shown, style="primary", icon="file"))
+
+    markup.row(
+        ibtn("Country", callback_data=f"stock_country|{key}", style="primary", icon="earth"),
+        ibtn("Refresh", callback_data=f"stock_get|{key}", style="success", icon="refresh"),
+    )
+    markup.row(ibtn("Remove CC", callback_data=f"stock_cc|{key}", style="danger", icon="trash"))
+    otp_link = _otp_group_links()[0]
+    if otp_link:
+        markup.row(ibtn("OTP Group", url=otp_link, style="success", icon="lock"))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(ibtn("\u25C0 Prev", callback_data=f"stock_page|{key}|{page - 1}",
+                            style="primary", icon="back"))
+        if page < pages - 1:
+            nav.append(ibtn(f"Next {page + 2}/{pages}", callback_data=f"stock_page|{key}|{page + 1}",
+                            style="success", icon="strelka_right"))
+        if nav:
+            markup.row(*nav)
+    bot.edit_message_text("\n".join(head), chat_id=chat_id, message_id=msg_id,
+                            parse_mode="HTML", reply_markup=markup)
+
+
+def show_stock_countries(chat_id, msg_id, key):
+    """Country breakdown for a folder that holds more than one country."""
+    scope = resolve_stock_scope(key)
+    if not scope:
+        bot.edit_message_text(f"{pe('cross', chr(0x274C))} This stock entry no longer exists.",
+                                chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
+        return
+    rows, _app, _price, _pfx, label = _scope_rows(scope)
+    avail = available_numbers_in_rows(rows)
+    counts = {}
+    for cc, _n in avail:
+        counts[cc] = counts.get(cc, 0) + 1
+    if not counts:
+        bot.edit_message_text(f"{pe('cross', chr(0x274C))} No free numbers in this stock.",
+                                chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
+        return
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for cc, cnt in counts.items():
+        iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
+        markup.add(ibtn(f"{_country_name(cc)} ({cnt})",
+                        callback_data=f"stock_pick|{key}|{cc}", style="primary",
+                        icon_id=flag_icon_id(iso)))
+    markup.add(ibtn("Back", callback_data=f"stock_get|{key}", style="danger", icon="back"))
+    bot.edit_message_text(
+        f"{pe('earth', chr(0x1F30D))} <b>{html_mod.escape(str(label))}</b>\n\n"
+        f"{pe('pin', chr(0x1F4CC))} Pick a country:",
+        chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
+
+
+def _state_for(update):
+    """Pending wizard state for a Message or a CallbackQuery."""
+    try:
+        chat = getattr(update, "chat", None)
+        if chat is None and getattr(update, "message", None) is not None:
+            chat = update.message.chat
+        fu = getattr(update, "from_user", None)
+        uid = getattr(fu, "id", None)
+        if uid is not None and uid in user_states:
+            return user_states[uid]
+        if chat is not None and chat.id in user_states:
+            return user_states[chat.id]
+    except Exception:
+        pass
+    return {}
+
+
+def _show_app_picker(chat_id, msg_id, state):
+    """App chooser shown after the folder step (shared by file + manual paths)."""
+    groups = state.get("combo_groups") or {}
+    total = sum(len(v) for v in groups.values()) or len(state.get("combo_numbers") or [])
+    n_countries = len(groups) or 1
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for app in COMBO_APPS:
+        markup.add(ibtn(app, callback_data=f"combo_app|{app}", style="primary", icon_id=app_icon_id(app)))
+    markup.add(ibtn("Custom App", callback_data="combo_app_custom", style="success", icon="fire"))
+    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
+    head = (f"{pe('fire', chr(0x1F525))} <b>SELECT APP</b>\n"
+            "\u2501" * 13 + "\n"
+            f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> "
+            f"{html_mod.escape(str(state.get('folder_name') or 'No folder'))}\n"
+            f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total} across {n_countries} countries\n\n"
+            f"{pe('dollar', chr(0x1F4B5))} Next: app, then the price per OTP.")
+    if msg_id:
+        bot.edit_message_text(head, chat_id=chat_id, message_id=msg_id,
+                                parse_mode="HTML", reply_markup=markup)
+    else:
+        bot.send_message(chat_id, head, parse_mode="HTML", reply_markup=markup)
+
+
+def _show_folder_picker(chat_id, msg_id, state):
+    """Folder chooser — every country in the upload lands in the chosen folder."""
+    groups = state.get("combo_groups") or {}
+    total = sum(len(v) for v in groups.values())
+    lines = [f"{pe('fire', chr(0x1F525))} <b>FILE RECEIVED</b>",
+             "\u2501" * 13,
+             f"{pe('archive', chr(0x1F4C2))} <b>Numbers:</b> {total}",
+             f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {len(groups)}"]
+    for cc, nums in list(groups.items())[:8]:
+        lines.append(f"  {_flag_for(cc)} {html_mod.escape(str(_country_name(cc)))} \u2014 {len(nums)}")
+    if state.get("combo_skipped"):
+        lines.append(f"{pe('warning_yellow', chr(0x26A0))} Skipped (no country match): "
+                     f"{state['combo_skipped']}")
+    lines.append("\u2501" * 13)
+    lines.append(f"{pe('archive', chr(0x1F4C2))} <b>Pick a folder</b> \u2014 every country above "
+                 f"is stored in it together.")
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for name, cnt in get_folder_names()[:10]:
+        markup.add(ibtn(f"{name} ({cnt})", callback_data=f"combo_folder|{_folder_callback_key(name)[2:]}",
+                        style="primary", icon="file"))
+    markup.add(ibtn("New Folder", callback_data="combo_folder|__new__", style="success", icon="plus"))
+    markup.add(ibtn("No Folder", callback_data="combo_folder|__none__", style="primary", icon="back"))
+    markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
+    text = "\n".join(lines)
+    if msg_id:
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                parse_mode="HTML", reply_markup=markup)
+    else:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def combo_folder_selection(call):
+    """Admin picked (or is creating) the folder that holds this upload."""
+    state = _state_for(call)
+    if not state or state.get("step") != "choose_folder":
+        bot.answer_callback_query(call.id, "\u274c No pending upload.", show_alert=True)
+        return
+    choice = call.data.split("|", 1)[1]
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+    if choice == "__new__":
+        state["step"] = "folder_name"
+        set_state(chat_id, state)
+        set_state(call.from_user.id, state)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="cross"))
+        bot.edit_message_text(
+            f"{pe('archive', chr(0x1F4C2))} <b>NEW FOLDER</b>\n\n"
+            "Send the folder name (max 40 chars).\n"
+            "Example: <code>All In One</code> \u2014 every country you uploaded goes in together.",
+            chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+    folder = "" if choice == "__none__" else choice[:40].strip()
+    state["folder_name"] = folder or None
+    state["step"] = "choose_app"
+    set_state(chat_id, state)
+    set_state(call.from_user.id, state)
+    _show_app_picker(chat_id, msg_id, state)
+
+
+def combo_folder_name_handler(message):
+    """Admin typed a new folder name (registered after `bot` exists)."""
+    state = get_state(message)
+    if message.text and message.text.strip() == "/cancel":
+        clear_state(message)
+        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
+        return
+    name = (message.text or "").strip().replace("|", "/")[:40]
+    if not name:
+        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Folder name cannot be empty. Send again:",
+                     parse_mode="HTML")
+        return
+    state["folder_name"] = name
+    state["step"] = "choose_app"
+    set_state(message.chat.id, state)
+    set_state(message.from_user.id, state)
+    _show_app_picker(message.chat.id, None, state)
+
+
+def delete_folder(folder_name):
+    """Delete every row in a folder. Returns the number of numbers removed."""
+    rows = get_folder_rows(folder_name)
+    removed = sum(len(r[2]) for r in rows)
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("DELETE FROM combos WHERE folder_name=?", (folder_name,))
+            conn.commit()
+        finally:
+            conn.close()
+    return removed
 
 def get_all_combos():
     conn = sqlite3.connect(DB_PATH)
@@ -4239,27 +4745,51 @@ logger.info(
 )
 
 # =========================== BROADCAST STOCK UPDATE (placed after bot init) ===========================
-def broadcast_stock_update(country_code, app_name, number_count, numbers=None):
-    """Send a stock update notification to all users (OTP groups stay OTP-only)."""
-    iso = COUNTRY_CODES.get(country_code, (country_code, "UN"))[1]
-    flag_html = flag_emoji_html(iso)
-    name = COUNTRY_CODES.get(country_code, (country_code, "UN"))[0]
-    app_emoji = app_emoji_html(app_name)
-    msg = (f"📦 <b>New Stock Added!</b>\n"
-           f"{flag_html} <b>Country:</b> {name}\n"
-           f"{app_emoji} <b>App:</b> {app_name}\n"
-           f"📞 <b>Numbers:</b> {number_count}\n"
-           f"━━━━━━━━━━━━━━━\n"
-           f"🔄 <b>Update your list now!</b>")
 
-    # NOTE: OTP groups no longer receive stock broadcasts - they are OTP-only.
+def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
+                           price=None, folder_name=None, groups=None):
+    """Broadcast the 'New Stock Added' card to every user.
 
-    # Send to all users
-    for uid in get_all_users():
-        try:
-            bot.send_message(uid, msg, parse_mode="HTML")
-        except Exception as e:
-            logger.warning(f"Failed to send stock update to {uid}: {e}")
+    The card never contains the numbers themselves — the Get Numbers button is
+    the only entry point, so the list stays behind one tap.
+    """
+    try:
+        if groups:
+            countries = list(groups.keys())
+            total = sum(len(v) for v in groups.values())
+            flat = [n for v in groups.values() for n in v]
+        else:
+            countries = [country_code] if country_code else []
+            total = int(number_count or 0)
+            flat = list(numbers or [])
+        label = (folder_name or (_country_name(country_code) if country_code else "Stock"))
+        if price is None:
+            price = get_otp_price()
+        prefix = detect_prefix(flat)
+        card = build_stock_broadcast_card(label, app_name, total, countries, price, prefix)
+
+        if folder_name:
+            key = _folder_callback_key(folder_name)
+        else:
+            key = f"c:{country_code}|{app_name or 'WhatsApp'}"
+        callback = f"stock_get|{key}"
+        if len(callback.encode()) > 64:
+            logger.warning(f"stock callback too long, truncating: {callback!r}")
+            callback = callback[:64]
+
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Get Numbers", callback_data=callback, style="success", icon="fire"))
+        sent = failed = 0
+        for uid in get_all_users():
+            try:
+                bot.send_message(uid, card, parse_mode="HTML", reply_markup=markup)
+                sent += 1
+            except Exception as e:
+                failed += 1
+                logger.warning(f"Failed to send stock update to {uid}: {e}")
+        logger.info(f"[STOCK BROADCAST] {label} → sent={sent} failed={failed} total={total}")
+    except Exception as e:
+        logger.error(f"broadcast_stock_update failed: {e}")
 
 # =========================== FORCE SUB CHECK ===========================
 def force_sub_check(user_id):
@@ -4305,9 +4835,7 @@ def force_sub_markup():
 def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     otp = extract_otp(sms)
     country_name, iso, _ = get_country_info(number)
-    flag_html = flag_emoji_html(iso)
     service = app_name if app_name else detect_service(sms)
-    app_emoji = app_emoji_html(service)
 
     # FIXED: Only filter by detect_service results, NOT by app names from
     # Ivasms originator, combos table, or admin-assigned apps
@@ -4337,25 +4865,17 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
 
     if user_id:
         try:
-            markup = types.InlineKeyboardMarkup()
-            markup.row(ibtn("Owner", url="https://t.me/Jibohu1", style="primary", icon="admin"),
-                       ibtn("Channel", url="https://t.me/Anonmatrixx_channel", style="primary", icon="announcement"))
-            msg = (f"{pe('fire', '🏆')} <b>MATRIXX SMS V3</b> {pe('fire', '🏆')}\n"
-                   f"{flag_emoji_html(iso)} <b>Country:</b> {html_mod.escape(str(country_name))}\n"
-                   f"{app_emoji} <b>Service:</b> {html_mod.escape(str(service))}\n"
-                   f"{pe('phone', '📱')} <b>Number:</b> {html_mod.escape(str(number))}\n"
-                   f"{pe('key', '🔑')} <b>Code:</b> <code>{html_mod.escape(str(otp))}</code>\n"
-                   f"{pe('info_bw', '⏰')} <b>Time:</b> {html_mod.escape(str(date_str))}\n"
-                   f"{pe('dollar', '💰')} <b>Balance:</b> ${new_balance}")
-            bot.send_message(user_id, msg, reply_markup=markup, parse_mode="HTML")
+            dm_msg, dm_kb = build_otp_card(
+                number, otp, service, iso, sms_text=sms,
+                price=per_otp, balance=new_balance)
+            _send_dm_card(user_id, dm_msg, dm_kb)
             logger.info(f"OTP sent to user {user_id}")
         except Exception as e:
             logger.error(f"DM failed: {e}")
 
     try:
         number_link, channel_link = _otp_group_links()
-        text, kb = build_otp_card(number, otp, service, iso,
-                                           sms_text=sms,
+        text, kb = build_otp_group_message(number, otp, service, iso,
                                            number_link=number_link,
                                            channel_link=channel_link)
         send_to_telegram_group(text, otp, number, kb)
@@ -4596,7 +5116,7 @@ _OTP_CARD_DEFAULTS = {
     'otp_card_show_app': '1',
     'otp_card_show_number': '1',
     'otp_card_show_time': '1',
-    'otp_card_mask': 'default',
+    'otp_card_mask': 'none',
     'otp_card_copy': '1',
     'otp_card_money': '1',
     'otp_card_full_sms': '1',
@@ -4674,16 +5194,18 @@ def _card_money(number, app_hint=None):
 def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
                    price=None, balance=None, number_link=None, channel_link=None,
                    app_hint=None):
-    """Build the Matrixx OTP card: boxed line, then copy / added / balance.
+    """Build the Matrixx OTP card that lands in the user's **DM**.
 
-    Falls back to the shared premium_emoji format when the card is switched
-    off, and appends the full SMS when no code could be extracted - so an
-    unparseable SMS still lands in the group instead of posting "Code: N/A".
+    The group keeps the shared default layout
+    (premium_emoji.build_otp_group_message); this card is DM-only, so it can
+    carry premium emoji freely: fire instead of "VIP", a premium flag, and the
+    full number (mask=none) instead of the watermarked group number.
     """
     if not _card_flag('otp_card_on'):
+        # Card switched off: still DM the shared format rather than going silent.
         return build_otp_group_message(number, otp, service, iso,
-                                      number_link=number_link,
-                                      channel_link=channel_link)
+                                       number_link=number_link,
+                                       channel_link=channel_link)
 
     otp_plain = str(otp or '').strip()
     has_code = otp_plain.upper() not in _NO_CODE_VALUES
@@ -4691,26 +5213,19 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     svc = str(service or '').strip() or 'Unknown'
     header = str(_card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
     lang = str(_card_setting('otp_card_lang') or 'EN').strip().upper().lstrip('#') or 'EN'
-    mask_style = str(_card_setting('otp_card_mask') or 'default')
+    mask_style = str(_card_setting('otp_card_mask') or 'none')
 
+    # --- header line: fire | flag | ISO | number | service | time | #lang
+    # Plain HTML (no <pre>): premium <tg-emoji> tags are legal here, and the
+    # monospace box is what made the DM look like a quoted group post.
     try:
         flag = country_flag(number)
     except Exception:
         flag = ''
 
-    # --- boxed header line: VIP | flag | ISO | number | service | time | #lang
-    # Everything inside <pre> must be plain text: Telegram refuses nested
-    # entities there, so premium emoji are downgraded to their unicode glyph.
-    def _plain(v):
-        return html_mod.escape(strip_html_tags(str(v or '')))
-
-    line_parts = []
-    if _card_flag('otp_card_box_premium'):
-        line_parts.append(_plain('\U0001F525'))
-    else:
-        line_parts.append('VIP')
+    line_parts = [pe('fire', '\U0001F525')]
     if flag:
-        line_parts.append(_plain(flag))
+        line_parts.append(flag)
     line_parts.append(html_mod.escape(iso_v))
     if _card_flag('otp_card_show_number'):
         line_parts.append(html_mod.escape(otp_mask_number(number, mask_style)))
@@ -4719,7 +5234,7 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     if _card_flag('otp_card_show_time'):
         line_parts.append(datetime.now().strftime('%H:%M:%S'))
     line_parts.append(html_mod.escape('#' + lang))
-    text = "<pre>" + ' '.join(p for p in line_parts if p) + "</pre>"
+    text = ' '.join(p for p in line_parts if p)
 
     # --- no code in the SMS: post the whole message instead of "N/A"
     if not has_code and _card_flag('otp_card_full_sms'):
@@ -4728,7 +5243,7 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
                  + "<blockquote>" + html_mod.escape(body) + "</blockquote>")
 
     markup = types.InlineKeyboardMarkup()
-    copy_payload = otp_plain if has_code else _card_excerpt(sms_text, 256)
+    copy_payload = otp_plain if has_code else ''  # nothing to copy without a code
     if _card_flag('otp_card_copy') and copy_payload:
         markup.row(ibtn(iso_v + " | " + header, copy_text_str=copy_payload,
                         style="success", icon="fire"))
@@ -4759,7 +5274,28 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
         if link:
             markup.row(ibtn("BOT", url=link, style="primary", icon="link"))
 
-    return text, markup.to_dict()
+    kb = markup.to_dict()
+    if not kb.get("inline_keyboard"):
+        kb = None  # empty markup makes Telegram reject the DM
+    return text, kb
+
+
+def _send_dm_card(chat_id, text, kb=None):
+    """Send the DM OTP card; fall back to plain text if the HTML is rejected."""
+    if not text:
+        return False
+    try:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb,
+                         disable_web_page_preview=True)
+        return True
+    except Exception as e:
+        logger.warning(f"[DM CARD] HTML send failed for {chat_id}: {e}")
+    try:
+        bot.send_message(chat_id, strip_html_tags(text))
+        return True
+    except Exception as e:
+        logger.error(f"[DM CARD] plain send failed for {chat_id}: {e}")
+    return False
 
 
 def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
@@ -5312,12 +5848,10 @@ class ChoiceSMSForwarder:
                     otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
-                    cflag = country_flag(sms['country'])
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_card(
+                    msg, kb = build_otp_group_message(
                         sms.get('phone'), otp_plain, sms.get('service'), iso,
-                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -5352,16 +5886,12 @@ class ChoiceSMSForwarder:
                                         logger.info(f"Choice SMS: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
                                     except Exception as bal_err:
                                         logger.error(f"Choice SMS: Balance credit failed for {matched_user}: {bal_err}")
-                                    dm_msg = (
-                                        f"{pe('fire', '🏆')} <b>MATRIXX SMS V3</b> {pe('fire', '🏆')}\n"
-                                        f"{cflag} <b>Country:</b> {html_mod.escape(str(sms['country']))}\n"
-                                        f"{pe('settings_bw', '⚙')} <b>Service:</b> {html_mod.escape(str(sms['service']))}\n"
-                                        f"{pe('phone', '📱')} <b>Number:</b> {html_mod.escape(str(sms['phone']))}\n"
-                                        f"{pe('key', '🔑')} <b>Code:</b> <code>{html_mod.escape(str(otp_display))}</code>\n"
-                                        f"{pe('info_bw', '⏰')} <b>Time:</b> {html_mod.escape(str(sms['timestamp']))}\n"
-                                        f"{pe('dollar', '💰')} <b>Balance:</b> ${new_balance}"
-                                    )
-                                    send_html_safe(matched_user, dm_msg)
+                                    dm_msg, dm_kb = build_otp_card(
+                                        sms.get('phone'), otp_plain,
+                                        sms.get('service'), iso,
+                                        sms_text=sms.get('full_text'),
+                                        price=per_otp, balance=new_balance)
+                                    _send_dm_card(matched_user, dm_msg, dm_kb)
                                     logger.info(f"Choice SMS: DM sent to user {matched_user} for number {phone_digits}")
                                 except Exception as dm_err:
                                     logger.error(f"Choice SMS: DM to {matched_user} failed: {dm_err}")
@@ -7166,12 +7696,10 @@ class SMSPanelForwarder:
                     otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
-                    cflag = country_flag(sms['country'])
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_card(
+                    msg, kb = build_otp_group_message(
                         sms.get('phone'), otp_plain, sms.get('service'), iso,
-                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -7203,22 +7731,12 @@ class SMSPanelForwarder:
                                     logger.info(f"Panel [{self.name}]: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
                                 except Exception as bal_err:
                                     logger.error(f"Panel [{self.name}]: Balance credit failed for {matched_user}: {bal_err}")
-                                pe_fire = pe('fire', '\U0001f3c6')
-                                pe_sw = pe('settings_bw', '\u2699')
-                                pe_ph = pe('phone', '\U0001f4f1')
-                                pe_key = pe('key', '\U0001f511')
-                                pe_info = pe('info_bw', '\u23f0')
-                                pe_dol = pe('dollar', '\U0001f4b0')
-                                dm_msg = (
-                                    f"{pe_fire} <b>MATRIXX SMS V3</b> {pe_fire}\n"
-                                    f"{cflag} <b>Country:</b> {html_mod.escape(str(sms['country']))}\n"
-                                    f"{pe_sw} <b>Service:</b> {html_mod.escape(str(sms['service']))}\n"
-                                    f"{pe_ph} <b>Number:</b> {html_mod.escape(str(sms['phone']))}\n"
-                                    f"{pe_key} <b>Code:</b> <code>{html_mod.escape(str(otp_display))}</code>\n"
-                                    f"{pe_info} <b>Time:</b> {html_mod.escape(str(sms['timestamp']))}\n"
-                                    f"{pe_dol} <b>Balance:</b> ${new_balance}"
-                                )
-                                send_html_safe(matched_user, dm_msg)
+                                dm_msg, dm_kb = build_otp_card(
+                                    sms.get('phone'), otp_plain,
+                                    sms.get('service'), iso,
+                                    sms_text=sms.get('full_text'),
+                                    price=per_otp, balance=new_balance)
+                                _send_dm_card(matched_user, dm_msg, dm_kb)
                             except Exception as dm_err:
                                 logger.error(f"Panel [{self.name}] DM failed: {dm_err}")
 
@@ -7610,21 +8128,13 @@ def show_main_menu(chat_id, user_id, first_name):
         return
     watermark = get_setting('watermark') or "MATRIXX PREMIUM"
     text = (
-        f"┌─────────────────────┐\n"
-        f"│  {pe('star')} <b>MATRIXX PREMIUM</b>  │\n"
-        f"└─────────────────────┘\n\n"
-        f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{first_name}</a>!\n\n"
-        f"{pe('phone')} <b>GET NUMBER</b> — OTP SERVICE\n"
-        f"{pe('mail')} <b>TEMP EMAIL</b> — DISPOSABLE INBOX\n"
-        f"{pe('stats')} <b>TRAFFIC</b> — LIVE NETWORK\n"
-        f"{pe('lock')} <b>2FA ONLINE</b> — AUTHENTICATOR\n"
-        f"{pe('top')} <b>LEADERBOARD</b> — TOP USERS\n"
-        f"{pe('chart_up')} <b>STOCK INFO</b> — CHECK STOCK\n"
-        f"{pe('headphones')} <b>SUPPORT</b> — CONTACT ADMIN\n"
-        f"{pe('people')} <b>REFERRALS</b> — VIEW YOUR REFERRALS\n"
-        f"{pe('card')} <b>WITHDRAW</b> — REQUEST WITHDRAWAL\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f" {pe('record')} <b>POWERED BY {watermark}</b> {pe('record')}"
+        f"{pe('fire', '\U0001F525')} <b>MATRIXX PREMIUM</b>\n"
+        f"{pe('wave', '\U0001F44B')} Hey, <a href='tg://user?id={user_id}'>{first_name}</a>!\n"
+        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
+        f"{pe('phone', '\U0001F4F1')} Get Number \u00b7 {pe('stats', '\U0001F4CA')} Traffic \u00b7 {pe('top', '\U0001F451')} Leaderboard\n"
+        f"{pe('dollar', '\U0001F4B0')} Balance \u00b7 {pe('card', '\U0001F4B3')} Withdraw \u00b7 {pe('headphones', '\U0001F3A7')} Support\n"
+        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
+        f"{pe('record', '\U0001F518')} <b>{watermark}</b>"
     )
     markup = get_main_menu(user_id)
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
@@ -8091,28 +8601,36 @@ def balance_history_command(message):
     show_balance_history(message.chat.id, user_id=target)
 
 
+
 def show_stock_info(chat_id):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT country_code, combo_index, numbers, app_name FROM combos")
-    combos = c.fetchall()
-    conn.close()
+    """Stock overview. Folders first (they can span several countries), then
+    loose single-country combos."""
+    combos = get_all_combos()
+    folders = get_folder_names()
     total = 0
-    text = f"{pe('chart_up', '📈')} <b>STOCK INFO</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-    for cc, ci, nums_json, app_name in combos:
-        try:
-            nums = json.loads(nums_json)
-        except Exception:
-            nums = []
+    text = f"{pe('chart_up', chr(0x1F4C8))} <b>STOCK INFO</b>\n" + "\u2501" * 19 + "\n"
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for name, _cnt in folders:
+        info = get_folder_summary(name)
+        total += info["total"]
+        flags = " ".join(_flag_for(cc) for cc in info["countries"][:5])
+        text += (f"{pe('archive', chr(0x1F4C2))} <b>{html_mod.escape(str(name))}</b> "
+                 f"\u2014 {info['total']} numbers {flags}\n")
+        markup.add(ibtn(f"{name} ({info['total']})",
+                        callback_data=f"stock_get|{_folder_callback_key(name)}",
+                        style="success", icon="file"))
+    for cc, ci, app_name in combos:
+        nums = get_combo(cc, ci)
+        if not nums:
+            continue
         total += len(nums)
-        iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
-        flag_html = flag_emoji_html(iso)
-        name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
-        app_disp = html_mod.escape(app_name or "Unknown")
-        app_e = app_emoji_html(app_name or "")
-        text += f"{app_e} {app_disp} — {flag_html} {name}: {len(nums)} numbers\n"
-    text += f"\n{pe('stats', '📊')} <b>Total:</b> {total} numbers"
-    markup = types.InlineKeyboardMarkup()
+        app_e = app_emoji_html(app_name)
+        text += (f"{_flag_for(cc)} {html_mod.escape(str(_country_name(cc)))} "
+                 f"({app_e} {html_mod.escape(str(app_name))}): {len(nums)} numbers\n")
+        markup.add(ibtn(f"{_country_name(cc)} ({app_name})",
+                        callback_data=f"stock_get|c:{cc}|{app_name}",
+                        style="primary", icon_id=flag_icon_id(COUNTRY_CODES.get(cc, (cc, "UN"))[1])))
+    text += f"\n{pe('stats', chr(0x1F4CA))} <b>Total:</b> {total} numbers"
     markup.add(ibtn("Refresh", callback_data="refresh_stock", style="success", icon="refresh"))
     markup.add(ibtn("Close", callback_data="close_menu", style="danger", icon="cross"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
@@ -8521,6 +9039,33 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
             bot.register_next_step_handler_by_chat_id(chat_id, process_others_country)
         return
 
+    if data.startswith("stock_get|"):
+        show_folder_stock(chat_id, msg_id, data.split("|", 1)[1])
+        return
+
+    if data.startswith("stock_page|"):
+        _, _skey, _spage = data.split("|", 2)
+        show_folder_stock(chat_id, msg_id, _skey, page=_spage)
+        return
+
+    if data.startswith("stock_cc|"):
+        toggle_remove_cc(user_id)
+        show_folder_stock(chat_id, msg_id, data.split("|", 1)[1])
+        return
+
+    if data.startswith("stock_country|"):
+        show_stock_countries(chat_id, msg_id, data.split("|", 1)[1])
+        return
+
+    if data.startswith("stock_pick|"):
+        _, _skey, _scc = data.split("|", 2)
+        show_folder_stock(chat_id, msg_id, _skey, cc_filter=_scc)
+        return
+
+    if data.startswith("combo_folder|"):
+        combo_folder_selection(call)
+        return
+
     if data.startswith("usr_app|"):
         app = data.split("|")[1]
         show_user_countries(chat_id, app, msg_id)
@@ -8603,45 +9148,50 @@ def _strip_cc(number, country_key):
         return str(number)[cc_len:]
     return str(number)
 
-def _show_number_display(chat_id, message_id, number, country_key, app_name, extra_numbers=None):
-    """Display the assigned number(s) with CC toggle and other buttons."""
-    country_name = COUNTRY_CODES.get(country_key, (country_key, "Unknown"))[0]
-    iso = COUNTRY_CODES.get(country_key, (country_key, "UN"))[1]
-    flag = flag_emoji_html(iso)
-    svc = app_emoji_html(app_name)
 
+def _show_number_display(chat_id, message_id, number, country_key, app_name, extra_numbers=None):
+    """Your assigned number(s), styled like the stock screen."""
+    country_name = _country_name(country_key)
+    flag = _flag_for(country_key)
+    svc = app_emoji_html(app_name)
     remove_cc = get_remove_cc(chat_id)
-    if remove_cc:
-        display_number = _strip_cc(number, country_key)
-        cc_btn_text = "🌍 CC ON"
-    else:
-        display_number = f"+{number}"
-        cc_btn_text = "🌍 CC"
+
+    nums = extra_numbers if extra_numbers else [number]
+    if isinstance(nums, str):
+        nums = _split_assigned(nums)
+    nums = [n for n in nums if n] or [number]
+
+    shown_list = [_strip_cc(n, country_key) if remove_cc else f"+{n}" for n in nums]
+    price = resolve_otp_price(number, app_hint=app_name)
 
     msg_text = (
-        f"📞 <b>Number:</b> <code>{display_number}</code>\n"
-        f"{flag} <b>Country:</b> {country_name}\n"
-        f"{svc} <b>Service:</b> {app_name}\n"
-        f"⏳ <b>Status:</b> Waiting for SMS"
+        f"{pe('gift', chr(0x1F381))} <b>{html_mod.escape(str(country_name))}</b>"
+        f"  <code>{datetime.now().strftime('%H:%M')}</code>\n"
+        + "\u2501" * 13 + "\n"
+        f"{flag} <b>Country:</b> {html_mod.escape(str(country_name))}\n"
+        f"{svc} <b>Service:</b> {html_mod.escape(str(app_name))}\n"
+        f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> <code>{float(price):.4f} $ / OTP</code>\n"
+        f"{pe('hourglass', chr(0x23F3))} <b>Status:</b> Waiting for SMS"
     )
-    # Show extra numbers if num_per_request > 1 - CC mode applies to ALL of them
-    if extra_numbers:
-        if isinstance(extra_numbers, str):
-            extra_numbers = _split_assigned(extra_numbers)
-        lines = []
-        for n in extra_numbers:
-            shown = _strip_cc(n, country_key) if remove_cc else f"+{n}"
-            lines.append(f"\u2022 <code>{shown}</code>")
-        msg_text += f"\n\n📋 <b>All Assigned Numbers:</b>\n" + "\n".join(lines)
+    if len(shown_list) > 1:
+        msg_text += "\n\n" + f"{pe('phone', chr(0x1F4DE))} <b>All Assigned Numbers:</b>"
 
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("View OTP", url="https://t.me/AnonmatrixxOtp", style="primary", icon="eye"))
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for shown in shown_list:
+        markup.add(ibtn(shown, copy_text_str=shown, style="primary", icon="file"))
     markup.row(
-        ibtn(cc_btn_text, callback_data=f"toggle_cc|{app_name}|{country_key}|{number}", style="success", icon="earth"),
-        ibtn("Change Number", callback_data=f"chg_local|{app_name}|{country_key}", style="danger", icon="refresh"),
+        ibtn("Country", callback_data=f"usr_app|{app_name}", style="primary", icon="earth"),
+        ibtn("Refresh", callback_data=f"chg_local|{app_name}|{country_key}", style="success", icon="refresh"),
     )
+    markup.row(ibtn("CC ON" if remove_cc else "Remove CC",
+                    callback_data=f"toggle_cc|{app_name}|{country_key}|{number}",
+                    style="danger", icon="trash"))
+    otp_link = _otp_group_links()[0]
+    if otp_link:
+        markup.row(ibtn("OTP Group", url=otp_link, style="success", icon="lock"))
     markup.row(ibtn("Back", callback_data="nav_back", style="primary", icon="back"))
-    bot.edit_message_text(msg_text, chat_id, message_id, parse_mode="HTML", reply_markup=markup)
+    bot.edit_message_text(msg_text, chat_id=chat_id, message_id=message_id,
+                            parse_mode="HTML", reply_markup=markup)
 
 def _check_rate_limit(user_id):
     """Returns error string if cooldown/rate-limit blocks the request, else None."""
@@ -9343,15 +9893,72 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 
     if data == "admin_combos":
         combos = get_all_combos()
+        folders = get_folder_names()
         markup = types.InlineKeyboardMarkup(row_width=1)
+        grand_total = 0
+        for fname, _cnt in folders:
+            info = get_folder_summary(fname)
+            grand_total += info["total"]
+            flags = " ".join(_flag_for(cc) for cc in info["countries"][:4])
+            markup.add(ibtn(f"{fname} ({info['total']}) {flags}",
+                            callback_data=f"admin_folder|{_folder_callback_key(fname)}",
+                            style="success", icon="file"))
         for cc, ci, app_name in combos:
+            nums = get_combo(cc, ci)
+            if not nums:
+                continue
+            grand_total += len(nums)
             iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
             name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
             app_icon = app_emoji_html(app_name)
-            markup.add(ibtn(f"{name} ({app_icon} {app_name})", callback_data=f"admin_view_combo|{cc}|{ci}", style="primary", icon_id=flag_icon_id(iso)))
+            markup.add(ibtn(f"{name} ({app_icon} {app_name})", callback_data=f"admin_view_combo|{cc}|{ci}",
+                            style="primary", icon_id=flag_icon_id(iso)))
         markup.add(ibtn("Add Combo (TXT)", callback_data="admin_add_combo_txt", style="success", icon="plus"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="danger", icon="back"))
-        bot.edit_message_text("📦 <b>Combo Management</b>", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        bot.edit_message_text(
+            f"{pe('archive', chr(0x1F4C2))} <b>COMBO MANAGEMENT</b>\n"
+            + "\u2501" * 19 + "\n"
+            f"{pe('stats', chr(0x1F4CA))} Folders: <b>{len(folders)}</b>  \u00b7  "
+            f"Combos: <b>{len(combos)}</b>  \u00b7  Numbers: <b>{grand_total}</b>\n\n"
+            "Tap a folder to inspect or delete it.",
+            chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("admin_folder|"):
+        _fkey = data.split("|", 1)[1]
+        _scope = resolve_stock_scope(_fkey)
+        if not _scope or _scope[0] != "folder":
+            bot.answer_callback_query(call.id, "\u274c Folder not found.", show_alert=True)
+            return
+        _fname = _scope[1]
+        _info = get_folder_summary(_fname)
+        if not _info["total"]:
+            bot.answer_callback_query(call.id, "\u274c Folder is empty.", show_alert=True)
+            handle_admin_callback(call, "admin_combos", chat_id, msg_id)
+            return
+        _lines = [f"{pe('archive', chr(0x1F4C2))} <b>{html_mod.escape(_fname)}</b>",
+                  "\u2501" * 19,
+                  f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {_info['total']}",
+                  f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {len(_info['countries'])}"]
+        for _row in _info["rows"]:
+            _lines.append(f"  {_flag_for(_row[0])} {html_mod.escape(str(_country_name(_row[0])))} "
+                          f"\u2014 {len(_row[2])}")
+        _mk = types.InlineKeyboardMarkup(row_width=1)
+        _mk.add(ibtn("View Stock", callback_data=f"stock_get|{_fkey}", style="success", icon="eye"))
+        _mk.add(ibtn("Delete Folder", callback_data=f"admin_del_folder|{_fkey}", style="danger", icon="trash"))
+        _mk.add(ibtn("Back", callback_data="admin_combos", style="primary", icon="back"))
+        bot.edit_message_text("\n".join(_lines), chat_id=chat_id, message_id=msg_id,
+                                parse_mode="HTML", reply_markup=_mk)
+        return
+
+    if data.startswith("admin_del_folder|"):
+        _scope = resolve_stock_scope(data.split("|", 1)[1])
+        if not _scope or _scope[0] != "folder":
+            bot.answer_callback_query(call.id, "\u274c Folder not found.", show_alert=True)
+            return
+        _removed = delete_folder(_scope[1])
+        bot.answer_callback_query(call.id, f"\u2705 Folder deleted ({_removed} numbers).", show_alert=True)
+        handle_admin_callback(call, "admin_combos", chat_id, msg_id)
         return
 
     if data == "admin_add_combo_txt":
@@ -10100,7 +10707,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn("Add Traffic Rate (%)", callback_data="admin_add_traffic_rate", style="primary", icon="stats"))
         markup.add(ibtn(f"Real-time OTP [{rt_label}]", callback_data="admin_toggle_rt_otp", style=rt_style, icon="eye"))
         markup.add(ibtn("Maintenance", callback_data="admin_toggle_maintenance", style="danger", icon="wrench"))
-        markup.add(ibtn("OTP Card", callback_data="admin_otp_card", style="success", icon="envelope"))
+        markup.add(ibtn("DM Card", callback_data="admin_otp_card", style="success", icon="envelope"))
         markup.add(ibtn("All Settings (edit any)", callback_data="admin_all_settings", style="primary", icon="wrench"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
         bot.edit_message_text("⚙️ <b>Settings</b>", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
@@ -10148,7 +10755,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(_toggle("Copy Button", 'otp_card_copy', "link"))
         markup.add(_toggle("Added / Balance", 'otp_card_money', "dollar"))
         markup.add(_toggle("Full SMS When No Code", 'otp_card_full_sms', "warning"))
-        markup.add(_toggle("Premium Emoji In Box", 'otp_card_box_premium', "fire"))
         markup.add(_toggle("Bot Link Button", 'otp_card_botlink', "link"))
         markup.add(ibtn(f"Header: {_header}", callback_data="admin_otp_card_header",
                         style="primary", icon="star"))
@@ -10159,9 +10765,10 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn("Back", callback_data="admin_settings", style="danger", icon="back"))
         try:
             bot.edit_message_text(
-                pe('envelope', '\u2709\ufe0f') + " <b>OTP CARD</b>\n" +
+                pe('envelope', '\u2709\ufe0f') + " <b>DM CARD</b>\n" +
                 ("\u2501" * 19) + "\n"
-                "Shape of the card posted to the OTP groups. Tap a switch to flip it.",
+                "Shape of the OTP card sent to the user's DM. Group posts keep\n"
+                "the default Matrixx format. Tap a switch to flip it.",
                 chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         except Exception as e:
             logger.warning(f"admin_otp_card render: {e}")
@@ -10814,32 +11421,35 @@ def handle_combo_file(message):
         if not lines:
             bot.reply_to(message, "❌ Empty file.", parse_mode="HTML")
             return
-        first = clean_number(lines[0])
-        cc = detect_country_from_number(first)
-        if not cc:
-            bot.reply_to(message, "❌ Could not determine country.", parse_mode="HTML")
+        # Group by country so a single folder can hold several countries at once.
+        groups, skipped = {}, 0
+        for raw_num in lines:
+            digits = clean_number(raw_num)
+            if not digits:
+                continue
+            cc = detect_country_from_number(digits)
+            if not cc:
+                skipped += 1
+                continue
+            groups.setdefault(cc, []).append(digits)
+        if not groups:
+            bot.reply_to(message, "❌ Could not determine country for any number.",
+                         parse_mode="HTML")
             return
-        set_state(message.chat.id, {"combo_country": cc, "combo_numbers": lines, "step": "choose_app"})
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        apps = ["WhatsApp", "Facebook", "Instagram", "Telegram", "Twitter", "Google", "TikTok", "Snapchat", "PayPal"]
-        for app in apps:
-            markup.add(ibtn(app, callback_data=f"combo_app|{app}", style="primary", icon_id=app_icon_id(app)))
-        # FIXED: Custom app button with fire premium emoji
-        markup.add(ibtn(f"{pe('fire', '🔥')} Custom App", callback_data="combo_app_custom", style="success", icon="fire"))
-        markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-        bot.reply_to(message, f"{pe('fire', '🔥')} <b>FILE RECEIVED</b> {pe('fire', '🔥')}\n\n"
-                              f"{pe('archive', '📦')} <b>Numbers:</b> {len(lines)}\n"
-                              f"{pe('earth', '🌍')} <b>Country:</b> {country_flag(cc)} {html_mod.escape(str(COUNTRY_CODES.get(cc, (cc, cc))[0]))}\n\n"
-                              f"{pe('dollar', '💰')} Next: select the app, then set the price per OTP:",
-                     parse_mode="HTML", reply_markup=markup)
+        state = {"combo_groups": groups, "combo_numbers": lines,
+                 "combo_country": next(iter(groups)), "combo_skipped": skipped,
+                 "step": "choose_folder"}
+        set_state(message.chat.id, state)
+        set_state(message.from_user.id, state)
+        _show_folder_picker(message.chat.id, None, state)
     except Exception as e:
         bot.reply_to(message, f"❌ Error: {e}", parse_mode="HTML")
         clear_state(message)
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("combo_app|") and is_admin(call.from_user.id))
+
 def combo_app_selection(call):
     app = call.data.split("|")[1]
-    state = user_states.get(call.from_user.id, {})
+    state = _state_for(call)
     if not state or state.get("step") != "choose_app":
         bot.answer_callback_query(call.id, "❌ No pending combo.", show_alert=True)
         return
@@ -10848,18 +11458,21 @@ def combo_app_selection(call):
     if not cc or not lines:
         bot.answer_callback_query(call.id, "❌ Missing combo data.", show_alert=True)
         return
-    # FIXED: Ask admin for price per OTP before saving
+    # Ask admin for the price per OTP before saving
     state["selected_app"] = app
     state["step"] = "choose_price"
     set_state(call.message.chat.id, state)
     set_state(call.from_user.id, state)
     markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip", style="primary", icon="dollar"))
+    markup.add(ibtn("Skip (use global default)", callback_data="combo_price_skip",
+                    style="primary", icon="dollar"))
     markup.add(ibtn("Cancel", callback_data="admin_combos", style="danger", icon="back"))
-    bot.edit_message_text(f"{pe('fire', '🔥')} <b>APP SELECTED:</b> {app}\n\n"
-                          f"{pe('dollar', '💰')} <b>PRICE PER OTP:</b>\n"
-                          f"Send the price per OTP for this combo (e.g. <code>0.01</code>):",
-                          call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
+    bot.edit_message_text(
+        f"{pe('fire', chr(0x1F525))} <b>APP SELECTED:</b> {html_mod.escape(str(app))}\n\n"
+        f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP:</b>\n"
+        "Send the price per OTP for this combo (e.g. <code>0.01</code>):",
+        chat_id=call.message.chat.id, message_id=call.message.message_id,
+        parse_mode="HTML", reply_markup=markup)
 
 def combo_app_custom_selection(call):
     """FIXED: Custom app name entry with fire premium emoji."""
@@ -10893,26 +11506,42 @@ def combo_price_callbacks(call):
         bot.edit_message_text(f"{pe('cross', '❌')} Combo upload cancelled.",
                               call.message.chat.id, call.message.message_id, parse_mode="HTML")
 
-def _finish_combo_save(update, cc, lines, app, price):
-    """FIXED: Save the combo and confirm with fire premium emoji.
-    Works with both CallbackQuery (has .message) and Message objects."""
-    save_combo(cc, lines, app_name=app, broadcast=True, price_per_otp=price)
-    iso = COUNTRY_CODES.get(cc, (cc, "UN"))[1]
-    flag_html = flag_emoji_html(iso)
-    name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
-    app_icon = app_emoji_html(app)
-    price_txt = f"${price:.4f}" if price is not None else f"${get_otp_price():.4f} (global)"
+
+def _finish_combo_save(update, cc, lines, app, price, folder_name=None, groups=None):
+    """Save every country group under one folder, then broadcast a single card."""
+    state = _state_for(update)
+    if groups is None:
+        groups = state.get("combo_groups") or None
+    if folder_name is None:
+        folder_name = state.get("folder_name")
+
+    if groups:
+        for gcc, nums in groups.items():
+            save_combo(gcc, nums, app_name=app, broadcast=False, price_per_otp=price,
+                       folder_name=folder_name, prefix=detect_prefix(nums))
+        broadcast_stock_update(
+            next(iter(groups)), app, sum(len(v) for v in groups.values()),
+            numbers=None, price=price, folder_name=folder_name, groups=groups)
+    else:
+        save_combo(cc, lines, app_name=app, broadcast=True, price_per_otp=price,
+                   folder_name=folder_name)
+
     src = getattr(update, "message", None) or update
     chat_id = src.chat.id
     msg_id = src.message_id
+    total = sum(len(v) for v in groups.values()) if groups else len(lines or [])
+    n_countries = len(groups) if groups else 1
+    price_txt = f"${price:.4f}" if price is not None else f"${get_otp_price():.4f} (global)"
     confirm = (
-        f"{pe('fire', '🔥')} <b>COMBO UPLOADED!</b> {pe('fire', '🔥')}\n\n"
-        f"{pe('earth', '🌍')} <b>Country:</b> {flag_html} {name}\n"
-        f"{app_icon} <b>App:</b> {app}\n"
-        f"{pe('archive', '📦')} <b>Numbers:</b> {len(lines)}\n"
-        f"{pe('dollar', '💰')} <b>Price/OTP:</b> {price_txt}")
+        f"{pe('fire', chr(0x1F525))} <b>COMBO UPLOADED!</b> {pe('fire', chr(0x1F525))}\n\n"
+        f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> {html_mod.escape(str(folder_name or 'No folder'))}\n"
+        f"{app_emoji_html(app)} <b>App:</b> {html_mod.escape(str(app))}\n"
+        f"{pe('earth', chr(0x1F30D))} <b>Countries:</b> {n_countries}\n"
+        f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {total}\n"
+        f"{pe('dollar', chr(0x1F4B5))} <b>Price/OTP:</b> {price_txt}\n\n"
+        f"{pe('checkmark', chr(0x2705))} Broadcast sent to all users.")
     try:
-        bot.edit_message_text(confirm, chat_id, msg_id, parse_mode="HTML")
+        bot.edit_message_text(confirm, chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
     except Exception:
         bot.send_message(chat_id, confirm, parse_mode="HTML")
     clear_state(src)
@@ -10920,6 +11549,27 @@ def _finish_combo_save(update, cc, lines, app, price):
         handle_admin_callback(update, "admin_combos", chat_id, msg_id)
     except Exception:
         pass
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
+                     and get_state(msg).get("step") == "folder_name"
+                     and is_admin(msg.from_user.id))
+def combo_folder_name_handler(message):
+    """Admin typed a new folder name."""
+    state = get_state(message)
+    if message.text and message.text.strip() == "/cancel":
+        clear_state(message)
+        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
+        return
+    name = (message.text or "").strip().replace("|", "/")[:40]
+    if not name:
+        bot.reply_to(message, f"{pe('cross', chr(0x274C))} Folder name cannot be empty. Send again:",
+                     parse_mode="HTML")
+        return
+    state["folder_name"] = name
+    state["step"] = "choose_app"
+    set_state(message.chat.id, state)
+    set_state(message.from_user.id, state)
+    _show_app_picker(message.chat.id, None, state)
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("step") == "choose_price" and is_admin(msg.from_user.id))
 def combo_price_handler(message):
