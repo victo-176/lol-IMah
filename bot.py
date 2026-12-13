@@ -273,6 +273,9 @@ def credit_user_balance(user_id, amount, reason="otp", number=None,
             amount = 0.006
         logger.warning(f"credit for {user_id} had no usable amount - "
                        f"falling back to default {amount}")
+    # Binary floats accumulate dust over thousands of credits (x.9999999), which
+    # then shows on the card and can make a "0.018" balance read as 0.017.
+    amount = round(float(amount), 6)
     with _db_lock:
         conn = _get_conn()
         try:
@@ -286,8 +289,8 @@ def credit_user_balance(user_id, amount, reason="otp", number=None,
                           "VALUES (?, '', '', '', 0)", (user_id,))
             except Exception as row_err:
                 logger.warning(f"user row ensure failed for {user_id}: {row_err}")
-            c.execute("UPDATE users SET balance = COALESCE(balance, 0) + ? WHERE user_id = ?",
-                      (amount, user_id))
+            c.execute("UPDATE users SET balance = ROUND(COALESCE(balance, 0) + ?, 6) "
+                      "WHERE user_id = ?", (amount, user_id))
             if c.rowcount == 0:
                 logger.error(f"credit hit 0 rows for user {user_id} - retrying insert")
                 c.execute("INSERT INTO users (user_id, username, first_name, last_name, balance) "
@@ -617,6 +620,7 @@ UNICODE_FALLBACKS = {
 # PREMIUM_NAMED maps a semantic icon name used by pe()/ibtn() to a
 # <tg-emoji> id and its plain-unicode fallback.
 PREMIUM_NAMED = {
+    "dollar": ("\U0001F4B5", "5348469219761626211"),
     "ok":     ("✅", "5352694861990501856"),
     "no":     ("❌", "6267000941547885720"),
     "warn":   ("⚠️", "5336944168944047463"),
@@ -1422,6 +1426,13 @@ def init_db():
             ('otp_card_box_premium', '0'),
             ('otp_card_botlink', '0'),
             ('traffic_window_minutes', '60'),
+            # Credits: 'max' pays the higher of combo price / global rate,
+            # 'combo' pays the combo price exactly. Dedupe stops a re-polled
+            # OTP from paying twice. Service filter ships OFF so real traffic
+            # is never dropped silently.
+            ('credit_mode', 'max'),
+            ('credit_dedupe', '1'),
+            ('service_filter_on', '0'),
         ):
             c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)", (_k, _v))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('maintenance', '0')")
@@ -2065,33 +2076,67 @@ def get_user_by_number(number):
     conn.close()
     return None
 
+# Number -> app lookups are on the hot path (every incoming OTP, every price
+# resolution) and the combos table has to be scanned for each miss. Cache the
+# result for a minute so a busy panel does not hammer SQLite; uploads bump the
+# stamp below so new stock is seen immediately.
+_APP_LOOKUP_CACHE = {}
+_APP_LOOKUP_TTL = 60
+_APP_LOOKUP_STAMP = [0]
+
+
+def invalidate_app_lookup():
+    """Drop the number->app cache (called whenever stock changes)."""
+    _APP_LOOKUP_STAMP[0] += 1
+    _APP_LOOKUP_CACHE.clear()
+
+
 def get_app_for_number(number):
     """Look up which app a phone number is assigned to from combos.
 
-    One query for every combo row (the old version re-queried per app name and
-    died on a single malformed numbers cell, silently returning WhatsApp).
+    Returns "" when the number is not in any combo. It used to answer
+    "WhatsApp" for every unknown number, which is exactly how a wrong app name
+    (and therefore a wrong OTP price) ended up on cards and traffic rows.
     """
     target = clean_number(number)
     if not target:
-        return "WhatsApp"
+        return ""
+    stamp = _APP_LOOKUP_STAMP[0]
+    hit = _APP_LOOKUP_CACHE.get(target)
+    if hit and hit[0] == stamp and (time.time() - hit[1]) < _APP_LOOKUP_TTL:
+        return hit[2]
+    found = ""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
         try:
             c = conn.cursor()
             c.execute("SELECT app_name, numbers FROM combos ORDER BY id DESC")
             rows = c.fetchall()
         finally:
             conn.close()
+        best_rank = None
         for app_name, nums_json in rows:
             try:
                 nums = json.loads(nums_json) if nums_json else []
             except Exception:
                 continue
-            if target in {clean_number(n) for n in nums}:
-                return app_name or "WhatsApp"
+            for n in nums:
+                # Same matcher the price lookup uses: combos are often stored
+                # without the country code, so an exact-digits comparison
+                # missed them and the app (and its price) never resolved.
+                tier = _combo_number_match(target, clean_number(n))
+                if tier is None:
+                    continue
+                rank = (tier[0], tier[1])
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    found = str(app_name or "").strip()
     except Exception as e:
         logger.debug(f"get_app_for_number error: {e}")
-    return "WhatsApp"
+    if len(_APP_LOOKUP_CACHE) > 5000:
+        _APP_LOOKUP_CACHE.clear()
+    _APP_LOOKUP_CACHE[target] = (stamp, time.time(), found)
+    return found
 
 def get_otp_price():
     """Global default price credited per OTP received (admin-adjustable)."""
@@ -2168,12 +2213,130 @@ def get_price_for_number(number, app_hint=None):
                 best = (rank, p)
     return best[1] if best else None
 
+def get_credit_mode():
+    """'max' (default) = the higher of combo price and global rate wins.
+    'combo' = the combo's own price wins, global rate only as fallback."""
+    mode = str(get_setting('credit_mode') or 'max').strip().lower()
+    return mode if mode in ('max', 'combo') else 'max'
+
+
+def resolve_credit_price(number, app_hint=None):
+    """What one OTP on this number pays, guaranteed > 0.
+
+    In 'max' mode a combo that was uploaded with a small price cannot drag the
+    user below the global per-OTP rate: the credit is the larger of the two, so
+    nobody is under-paid because their row was uploaded cheap. Flip the admin
+    switch to 'combo' to pay the combo price exactly.
+    """
+    try:
+        base = float(get_otp_price() or 0.006)
+    except (TypeError, ValueError):
+        base = 0.006
+    if base <= 0:
+        base = 0.006
+    combo = get_price_for_number(number, app_hint=app_hint)
+    try:
+        combo = float(combo) if combo is not None else None
+    except (TypeError, ValueError):
+        combo = None
+    if combo is not None and combo <= 0:
+        combo = None
+
+    if combo is None:
+        price = base
+    elif get_credit_mode() == 'combo':
+        price = combo
+    else:
+        price = max(combo, base)
+    return round(max(price, 0.000001), 6)
+
+
 def resolve_otp_price(number, app_hint=None):
-    """Price credited for one OTP on this number: combo-specific, else global."""
-    p = get_price_for_number(number, app_hint=app_hint)
-    if p is None:
-        p = get_otp_price()
-    return p
+    """Backwards-compatible alias for resolve_credit_price."""
+    return resolve_credit_price(number, app_hint=app_hint)
+
+
+def _credited_recently(user_id, otp, seconds=90):
+    """True if this exact code was already credited to this user just now.
+
+    Panels re-serve the same row when their own timestamp drifts between polls,
+    which used to pay the same OTP twice. A duplicate must never double the
+    balance, but it must also never block a genuine new code.
+    """
+    otp = str(otp or '').strip()
+    if not otp:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM balance_ledger WHERE user_id=? AND otp=? AND reason='otp' "
+                "AND timestamp >= datetime('now', ?) LIMIT 1",
+                (user_id, otp, f'-{int(seconds)} seconds')).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.debug(f"credit dedupe check failed: {e}")
+        return False
+
+
+def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
+                        service_hint=None, sms_text=None):
+    """The one place an OTP turns into money. Returns (price, balance).
+
+    Every delivery path (IVASMS live feed, Choice SMS, generic panels) calls
+    this instead of its own copy of price -> credit -> referral, so a path can
+    no longer forget to credit, credit a different rate, or credit twice.
+    `service_hint` is the panel's CLI/sender column: the price is matched on
+    it, so a combo rate still applies when the label itself was blank.
+    """
+    if not user_id:
+        return price, None
+    service = normalize_app_label(service, sms_text, number,
+                                  service_hint=service_hint,
+                                  extra_hints=[get_setting('default_app')])
+    if price is None:
+        price = resolve_credit_price(number, app_hint=service)
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        price = resolve_credit_price(number, app_hint=service)
+    if price <= 0:
+        price = resolve_credit_price(number, app_hint=service)
+
+    if str(get_setting('credit_dedupe') or '1') != '0' and _credited_recently(user_id, otp):
+        logger.info(f"[CREDIT] duplicate OTP {otp} for user {user_id} - already paid")
+        return price, get_balance(user_id)
+
+    try:
+        new_balance = credit_user_balance(user_id, price, reason="otp",
+                                          number=number, service=service, otp=otp)
+        logger.info(f"[CREDIT] user {user_id} +{price} -> {new_balance} "
+                    f"(app={service}, mode={get_credit_mode()})")
+    except Exception as e:
+        logger.error(f"[CREDIT] failed for user {user_id}: {e}")
+        return price, None
+    try:
+        credit_referral_otp(user_id)
+    except Exception as e:
+        logger.warning(f"[CREDIT] referral step failed for {user_id}: {e}")
+    return price, new_balance
+
+
+def _fmt_money(value):
+    """Money label: exactly 3 decimals (0.012 / 38.747).
+
+    Only a sub-cent amount that would round to 0.000 falls back to 4 decimals,
+    so a real credit never shows up on the card as "Added +0.000".
+    """
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != 0 and abs(v) < 0.0005:
+        return format(v, '.4f')
+    return format(v, '.3f')
 
 def _split_assigned(cell):
     """Split an assigned_number cell into individual numbers (comma-separated multi-assign)."""
@@ -2429,6 +2592,12 @@ def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadca
         finally:
             conn.close()
     _persist_db()
+    # New stock changes which app a number belongs to, so drop the cached
+    # number->app map or fresh uploads keep the old name for a minute.
+    try:
+        invalidate_app_lookup()
+    except Exception:
+        pass
     # No broadcast here, by design: uploading stock must never push numbers
     # (or a stock card) at users. Allocation happens when a user asks.
     return
@@ -3908,6 +4077,10 @@ def delete_combo(country_code, combo_index=None):
             conn.commit()
         finally:
             conn.close()
+    try:
+        invalidate_app_lookup()
+    except Exception:
+        pass
 
 def get_available_numbers(country_code, combo_index=1, user_id=None):
     all_numbers = get_combo(country_code, combo_index, user_id)
@@ -3951,9 +4124,19 @@ def credit_unmatched_otp():
     except Exception as e:
         logger.warning(f"credit_unmatched_otp failed: {e}")
 
-def log_otp(number, otp, full_message, assigned_to=None, panel=None):
-    service = detect_service(full_message)
+def log_otp(number, otp, full_message, assigned_to=None, panel=None, app_name=None):
+    """Store one received OTP and its traffic hit.
+
+    `app_name` is the app the caller already resolved (panel originator, stock
+    app, complaint-free fallbacks). It used to be thrown away and recomputed
+    with detect_service(full_message), which returns nothing for the many SMS
+    bodies that never spell out the brand — so otp_logs and the Traffic screen
+    filled up with literal "unknown" routes.
+    """
+    service = normalize_app_label(app_name, full_message, number)
     country_name, iso, _ = get_country_info(number)
+    if not country_name or country_name == "Unknown":
+        country_name = iso if iso and iso != "UN" else "Unknown"
     with _db_lock:
         conn = _get_conn()
         c = conn.cursor()
@@ -4016,9 +4199,15 @@ def log_traffic(app_name, country):
     the Traffic view can show only the last hour. Rows older than the window
     are deleted on every insert, so the table stays small no matter how much
     traffic comes through.
+
+    The label is normalised here too (never "Unknown"/"unknown"/blank): this
+    table is what the Traffic screen renders, and that is where the app name
+    used to come out as "unknown".
     """
-    app = (str(app_name or "Unknown").strip() or "Unknown")
-    ctry = (str(country or "Unknown").strip() or "Unknown")
+    app = normalize_app_label(app_name, None, None, use_stock=False)
+    ctry = re.sub(r'\s+', ' ', str(country or '')).strip() or 'Unknown'
+    if ctry.lower() in ('unknown', 'none', 'null', 'n/a', 'na', '-'):
+        ctry = 'Unknown'
     try:
         with _db_lock:
             conn = _get_conn()
@@ -4040,31 +4229,153 @@ def _prune_stale_traffic(lock):
 
 
 def get_traffic_rows(limit=25):
-    """Traffic rows inside the rolling window, with each entry's share."""
+    """Traffic rows inside the rolling window, with each entry's share.
+
+    Rows are merged case-insensitively ("WhatsApp" + "whatsapp" + "Whatsapp"
+    are one route) and anything still labelled unknown/blank is shown as the
+    app we can resolve for that route, else "SMS" — never "unknown".
+    """
     window = _traffic_window_seconds()
     cutoff = int(time.time()) - window
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     try:
         c.execute("SELECT app_name, country, COUNT(*) AS hits FROM traffic_events "
-                  "WHERE ts >= ? GROUP BY app_name, country "
-                  "ORDER BY hits DESC, app_name ASC LIMIT ?", (cutoff, limit))
-        rows = c.fetchall()
+                  "WHERE ts >= ? GROUP BY LOWER(TRIM(app_name)), LOWER(TRIM(country)) "
+                  "ORDER BY hits DESC, app_name ASC", (cutoff,))
+        raw_rows = c.fetchall()
         # Share % is of all traffic in the window, not of the top-N slice
         # being rendered, or the percentages get inflated.
         c.execute("SELECT COUNT(*) FROM traffic_events WHERE ts >= ?", (cutoff,))
         total = c.fetchone()[0] or 0
     except Exception as e:
         logger.debug(f"get_traffic_rows error: {e}")
-        rows = []
+        raw_rows = []
         total = 0
     conn.close()
+
+    merged = {}
+    order = []
+    for app, ctry, cnt in raw_rows:
+        raw_app = str(app or '').strip()
+        label = 'SMS' if is_junk_app_label(raw_app) else _pretty_label(raw_app)
+        label = label or 'SMS'
+        ctry_l = re.sub(r'\s+', ' ', str(ctry or '')).strip()
+        key = (label.lower(), ctry_l.lower())
+        if key not in merged:
+            merged[key] = [label, ctry_l or 'Unknown', 0]
+            order.append(key)
+        merged[key][2] += (cnt or 0)
+        # Prefer the properly capitalised spelling for the route's label.
+        if label[:1].isupper() and merged[key][0][:1].islower():
+            merged[key][0] = label
+
+    merged_rows = sorted(((merged[k][0], merged[k][1], merged[k][2]) for k in order),
+                         key=lambda r: (-r[2], r[0].lower()))
     out = []
-    for app, ctry, cnt in rows:
-        cnt = cnt or 0
+    for app, ctry, cnt in merged_rows[:limit]:
         pct = (cnt / total * 100.0) if total else 0.0
         out.append((app, ctry, cnt, pct))
     return out, total
+
+
+def _epoch_from_ts(ts):
+    """Epoch seconds from the timestamp formats otp_logs stores, else None."""
+    raw = str(ts or '').strip().replace('T', ' ').split('.')[0][:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(raw, fmt).timestamp())
+        except Exception:
+            continue
+    return None
+
+
+def backfill_app_labels(limit=200000):
+    """Repair rows saved before the label fix.
+
+    Older builds wrote literal "unknown" (and blank / "Unknown") into
+    otp_logs.service, traffic_events.app_name and traffic_log.app_name — that
+    is the "traffic says unknown" the owner still sees after upgrading. This
+    rewrites those rows using the same resolver the live path uses, merges the
+    duplicates and returns a small report.
+    """
+    stats = {'otp_logs': 0, 'events': 0, 'log_rows': 0, 'remaining': 0}
+    junk_sql = ("(service IS NULL OR TRIM(service)='' OR LOWER(TRIM(service)) IN "
+                "('unknown','none','null','nil','na','n/a','sms','info',"
+                "'notify','notification','sender','-'))")
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                # 1) otp_logs: the historical source of truth for one OTP.
+                c.execute(f"SELECT id, number, service, full_message FROM otp_logs "
+                          f"WHERE {junk_sql} ORDER BY id DESC LIMIT ?", (limit,))
+                fixes = c.fetchall()
+                for row_id, number, _old, body in fixes:
+                    label = normalize_app_label('', body, number)
+                    if is_junk_app_label(label):
+                        label = 'SMS'
+                    c.execute("UPDATE otp_logs SET service=? WHERE id=?", (label, row_id))
+                    stats['otp_logs'] += 1
+
+                # 2) traffic_events: rebuild the rolling window from otp_logs.
+                window = _traffic_window_seconds()
+                cutoff = int(time.time()) - window
+                c.execute("DELETE FROM traffic_events")
+                c.execute("SELECT number, service, country, timestamp FROM otp_logs "
+                          "WHERE timestamp >= datetime('now', ?)",
+                          (f'-{int(window // 60) + 10} minutes',))
+                for number, service, country, ts in c.fetchall():
+                    epoch = _epoch_from_ts(ts)
+                    if epoch is None or epoch < cutoff:
+                        continue
+                    label = normalize_app_label(service, '', number)
+                    ctry = re.sub(r'\s+', ' ', str(country or '')).strip() or 'Unknown'
+                    if ctry.lower() in ('unknown', 'none', 'null', 'n/a', 'na', '-'):
+                        ctry = 'Unknown'
+                    c.execute("INSERT INTO traffic_events (app_name, country, ts) "
+                              "VALUES (?, ?, ?)", (label, ctry, epoch))
+                    stats['events'] += 1
+
+                # 3) traffic_log: re-key junk routes onto the real app for that
+                #    country (most common non-junk label), else "SMS".
+                c.execute("SELECT app_name, country, count FROM traffic_log "
+                          "WHERE app_name IS NULL OR TRIM(app_name)='' OR "
+                          "LOWER(TRIM(app_name)) IN ('unknown','none','null','nil',"
+                          "'na','n/a','sms','info','notify','notification','sender','-')")
+                junk_rows = c.fetchall()
+                for app, country, count in junk_rows:
+                    c.execute("SELECT app_name, SUM(count) AS hits FROM traffic_log "
+                              "WHERE LOWER(TRIM(country)) = LOWER(TRIM(?)) AND "
+                              "app_name IS NOT NULL AND TRIM(app_name) <> '' AND "
+                              "LOWER(TRIM(app_name)) NOT IN ('unknown','none','null',"
+                              "'nil','na','n/a','sms','info','notify','notification',"
+                              "'sender','-') "
+                              "GROUP BY LOWER(TRIM(app_name)) ORDER BY hits DESC LIMIT 1",
+                              (str(country or ''),))
+                    best = c.fetchone()
+                    target = _pretty_label(best[0]) if best and best[0] else 'SMS'
+                    target = target or 'SMS'
+                    c.execute("DELETE FROM traffic_log WHERE app_name IS ? AND country IS ?",
+                              (app, country))
+                    c.execute("INSERT INTO traffic_log (app_name, country, count) VALUES (?, ?, ?) "
+                              "ON CONFLICT(app_name, country) DO UPDATE SET count = count + excluded.count",
+                              (target, country, count or 0))
+                    stats['log_rows'] += 1
+
+                c.execute("SELECT COUNT(*) FROM traffic_events WHERE app_name IS NULL OR "
+                          "TRIM(app_name)='' OR LOWER(TRIM(app_name))='unknown'")
+                stats['remaining'] = c.fetchone()[0] or 0
+                c.execute("SELECT COUNT(*) FROM otp_logs WHERE " + junk_sql)
+                stats['remaining'] += c.fetchone()[0] or 0
+                conn.commit()
+            finally:
+                conn.close()
+        logger.info(f"[LABELS] backfill done: {stats}")
+    except Exception as e:
+        logger.warning(f"backfill_app_labels failed: {e}")
+    return stats
 
 
 def traffic_grade(pct):
@@ -5388,50 +5699,211 @@ def temp_email_watcher_loop():
             logger.error(f"Temp email watcher error: {e}")
         time.sleep(TEMP_EMAIL_POLL_SECONDS)
 
+# Canonical brand key -> search tokens. detect_service() returns the key,
+# _pretty_label() turns it into the spelling the card shows. Tokens are matched
+# longest-first, so "whatsapp business" wins over "whatsapp".
+_SERVICE_KEYWORDS = {
+    'whatsappbusiness': ("whatsapp business", "wa business", "waba"),
+    'whatsapp': ("whatsapp", "whats app", "واتساب", "واتس"),
+    'facebook': ("facebook", "face book", "meta platforms", "فيسبوك", "فيس بوك"),
+    'messenger': ("facebook messenger", "fb messenger", "messenger"),
+    'instagram': ("instagram", "insta gram", "انستقرام", "انستا"),
+    'telegram': ("telegram", "تيليجرام", "تليجرام"),
+    'twitter': ("twitter", "تويتر", "x.com"),
+    'tiktok': ("tiktok", "tik tok", "تيك توك"),
+    'google': ("google", "gmail", "جوجل"),
+    'youtube': ("youtube", "يوتيوب"),
+    'microsoft': ("microsoft", "مايكروسوفت", "outlook", "office 365"),
+    'apple': ("apple", "icloud", "ابل", "أبل"),
+    'amazon': ("amazon", "امازون"),
+    'netflix': ("netflix", "نتفلكس"),
+    'spotify': ("spotify", "سبوتيفاي"),
+    'discord': ("discord", "ديسكورد"),
+    'linkedin': ("linkedin", "لينكد"),
+    'snapchat': ("snapchat", "سناب"),
+    'pinterest': ("pinterest", "بنتريست"),
+    'github': ("github", "جيت هاب"),
+    'paypal': ("paypal", "باي بال"),
+    'stripe': ("stripe",),
+    'wise': ("wise", "transferwise"),
+    'revolut': ("revolut",),
+    'monzo': ("monzo",),
+    'chime': ("chime",),
+    'cashapp': ("cash app", "cashapp"),
+    'venmo': ("venmo",),
+    'zelle': ("zelle",),
+    'payoneer': ("payoneer",),
+    'skrill': ("skrill",),
+    'neteller': ("neteller",),
+    'binance': ("binance", "بينانس"),
+    'bybit': ("bybit",),
+    'okx': ("okx",),
+    'kucoin': ("kucoin",),
+    'coinbase': ("coinbase",),
+    'trustwallet': ("trust wallet", "trustwallet"),
+    'metamask': ("metamask", "meta mask"),
+    'luno': ("luno",),
+    'yellowcard': ("yellow card", "yellowcard"),
+    'paystack': ("paystack",),
+    'flutterwave': ("flutterwave", "flutter wave"),
+    'opay': ("opay", "o pay"),
+    'palmpay': ("palm pay", "palmpay"),
+    'moniepoint': ("moniepoint", "monie point"),
+    'kuda': ("kuda", "kuda bank"),
+    'piggyvest': ("piggyvest", "piggy vest"),
+    'gtbank': ("gtbank", "gt bank", "guaranty trust"),
+    'accessbank': ("access bank",),
+    'zenithbank': ("zenith bank",),
+    'firstbank': ("first bank", "firstbank"),
+    'uba': ("united bank for africa",),
+    'wema': ("wema bank", "alat"),
+    'sterlingbank': ("sterling bank",),
+    'fidelitybank': ("fidelity bank",),
+    'unionbank': ("union bank",),
+    'polarisbank': ("polaris bank",),
+    'fcmb': ("fcmb",),
+    'ecobank': ("ecobank",),
+    'stanbic': ("stanbic",),
+    'capitec': ("capitec",),
+    'absa': ("absa",),
+    'fnb': ("first national bank",),
+    'nedbank': ("nedbank",),
+    'mtn': ("mtn",),
+    'airtel': ("airtel",),
+    'globacom': ("globacom", "glo network", "glo nigeria"),
+    '9mobile': ("9mobile", "etisalat"),
+    'vodacom': ("vodacom",),
+    'safaricom': ("safaricom", "m-pesa", "mpesa"),
+    'tigo': ("tigo",),
+    'bolt': ("bolt",),
+    'uber': ("uber", "اوبر"),
+    'glovo': ("glovo",),
+    'jumia': ("jumia",),
+    'boltfood': ("bolt food",),
+    'rebtel': ("rebtel",),
+    'talkatone': ("talkatone", "talk a tone"),
+    'textnow': ("textnow", "text now"),
+    'textplus': ("textplus", "text plus"),
+    'hushed': ("hushed",),
+    'google voice': ("google voice",),
+    'tinder': ("tinder",),
+    'badoo': ("badoo",),
+    'bumble': ("bumble",),
+    'grindr': ("grindr",),
+    'truthsocial': ("truth social",),
+    'signal': ("signal",),
+    'viber': ("viber", "فايبر"),
+    'line': ("line app", "line messenger", "لاين"),
+    'wechat': ("wechat", "we chat"),
+    'imo': ("imo",),
+    'skype': ("skype", "سكايب"),
+    'zoom': ("zoom",),
+    'steam': ("steam",),
+    'playstation': ("playstation", "psn code"),
+    'xbox': ("xbox",),
+    'roblox': ("roblox",),
+    'twitch': ("twitch",),
+    'reddit': ("reddit",),
+    'booking': ("booking.com", "booking", "بوكينج"),
+    'airbnb': ("airbnb", "ايربنب"),
+    'aliexpress': ("aliexpress", "ali express"),
+    'alibaba': ("alibaba",),
+    'temu': ("temu",),
+    'shein': ("shein",),
+    'walmart': ("walmart",),
+    'ebay': ("ebay",),
+    'dhl': ("dhl",),
+    'fedex': ("fedex",),
+    'ups': ("ups courier", "ups delivery"),
+    'bet9ja': ("bet9ja", "bet 9ja"),
+    'sportybet': ("sportybet", "sporty bet"),
+    '1xbet': ("1xbet", "1x bet"),
+    'megapari': ("megapari",),
+    'betwinner': ("betwinner", "bet winner"),
+    'melbet': ("melbet",),
+    'parimatch': ("parimatch", "pari match"),
+    '22bet': ("22bet", "22 bet"),
+    'betano': ("betano",),
+    'betfair': ("betfair",),
+    'pokerstars': ("pokerstars", "poker stars"),
+    '1win': ("1win",),
+    'mostbet': ("mostbet",),
+    'tala': ("tala", "تالا"),
+    'olx': ("olx", "اوليكس"),
+    'stcpay': ("stcpay", "stc pay"),
+}
+
+# Words that open an SMS but are never a brand.
+_BRAND_STOPWORDS = {
+    'your', 'you', 'dear', 'hi', 'hello', 'hey', 'code', 'otp', 'pin', 'sms',
+    'info', 'notice', 'alert', 'verification', 'verify', 'account', 'security',
+    'service', 'support', 'message', 'sender', 'from', 'the', 'and', 'use',
+    'this', 'password', 'login', 'bank', 'payment', 'transaction', 'do', 'not',
+    'share', 'team', 'app', 'notification', 'update', 'confirm', 'confirmation',
+    'please', 'here', 'is', 'thank', 'thanks', 'welcome', 'new', 'one', 'time',
+}
+
+def _brand_from_sms_prefix(text):
+    """Brand written at the start of an SMS ("REBTEL: code 1234").
+
+    Panels often put the real service in the body's first word even when their
+    sender column is a shortcode. Returns the brand as written, or "".
+    """
+    raw = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not raw:
+        return ''
+    candidates = []
+    patterns = (
+        r'^([A-Za-z][A-Za-z0-9&.\'\-]{2,20})\s*[:\-\u2013]\s*',
+        r'^(?:your|the)\s+([A-Za-z][A-Za-z0-9&.\'\-]{2,20})\s+'
+        r'(?:code|otp|verification|confirmation|security|login|password|pin)\b',
+        r'^([A-Za-z][A-Za-z0-9&.\'\-]{2,20})\s+(?:verification|confirmation|security|login)\s+code\b',
+        r'^([A-Za-z][A-Za-z0-9&.\'\-]{2,20})\s+(?:code|otp)\b',
+        r'(?:your|the)\s+([A-Za-z][A-Za-z0-9&.\'\-]{2,20})\s+'
+        r'(?:code|otp|verification|confirmation|pin)\b',
+    )
+    for pattern in patterns:
+        m = re.search(pattern, raw, re.IGNORECASE)
+        if m:
+            candidates.append(m.group(1))
+    for cand in candidates:
+        word = cand.strip(' .:-_')
+        if len(word) < 3:
+            continue
+        if word.lower() in _BRAND_STOPWORDS:
+            continue
+        if word.isdigit():
+            continue
+        return word
+    return ''
+
 def detect_service(message):
-    message_lower = str(message or "").lower()
-    services = {
-        "whatsapp": ["whatsapp", "واتساب", "واتس"],
-        "facebook": ["facebook", "فيسبوك", "fb"],
-        "instagram": ["instagram", "انستقرام", "انستا"],
-        "telegram": ["telegram", "تيليجرام", "تلي"],
-        "twitter": ["twitter", "تويتر", "twitter.com", "x.com"],
-        "google": ["google", "gmail", "جوجل", "جميل"],
-        "discord": ["discord", "ديسكورد"],
-        "line": ["line", "لاين"],
-        "viber": ["viber", "فايبر"],
-        "skype": ["skype", "سكايب"],
-        "snapchat": ["snapchat", "سناب"],
-        "tiktok": ["tiktok", "تيك توك", "تيك"],
-        "amazon": ["amazon", "امازون"],
-        "apple": ["apple", "ابل", "icloud"],
-        "microsoft": ["microsoft", "مايكروسوفت"],
-        "linkedin": ["linkedin", "لينكد"],
-        "uber": ["uber", "اوبر"],
-        "airbnb": ["airbnb", "ايربنب"],
-        "netflix": ["netflix", "نتفلكس"],
-        "spotify": ["spotify", "سبوتيفاي"],
-        "youtube": ["youtube", "يوتيوب"],
-        "github": ["github", "جيت هاب"],
-        "pinterest": ["pinterest", "بنتريست"],
-        "paypal": ["paypal", "باي بال"],
-        "booking": ["booking", "بوكينج"],
-        "tala": ["tala", "تالا"],
-        "olx": ["olx", "اوليكس"],
-        "stcpay": ["stcpay", "stc"],
-    }
+    """Best-effort brand detection from an SMS body (canonical lowercase key).
+
+    Returns "" when nothing matches; callers then try the panel's sender
+    column, the stock app, and finally "UNKNOWN". It never returns "SMS" or
+    "unknown" - those two used to leak straight into the OTP card.
+    """
+    text = str(message or '')
+    if not text.strip():
+        return ''
+    lowered = re.sub(r'\s+', ' ', text.lower())
     ranked = []
-    for service, keywords in services.items():
+    for service, keywords in _SERVICE_KEYWORDS.items():
         for kw in keywords:
             ranked.append((len(kw), service, kw))
-    ranked.sort(reverse=True)
+    ranked.sort(key=lambda item: (-item[0], item[1]))
     for _, service, kw in ranked:
-        if len(kw) <= 2:
-            if re.search(r'(?<![a-z0-9])' + re.escape(kw) + r'(?![a-z0-9])', message_lower):
+        if ' ' in kw:
+            if kw in lowered:
                 return service
-        elif kw in message_lower:
+            continue
+        if len(kw) <= 4:
+            if re.search(r'(?<![a-z0-9])' + re.escape(kw) + r'(?![a-z0-9])', lowered):
+                return service
+        elif kw in lowered:
             return service
-    return "unknown"
+    return _brand_from_sms_prefix(text).lower()
 
 def load_data():
     data = {}
@@ -6169,61 +6641,50 @@ def force_sub_markup():
     return markup
 
 # =========================== SENDING FUNCTIONS ===========================
-def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
+def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hint=None):
     otp = extract_otp(sms)
     country_name, iso, _ = get_country_info(number)
-    raw_service = str(app_name or detect_service(sms) or "").strip()
-    # The panel's originator is sometimes just a shortcode/number - sanitise it
-    # once here so the DM card header, the price hint and the admin feed all get
-    # a real app name instead of "12018906517".
-    service = sanitize_service_label(raw_service, sms, number)
+    # One resolver for every path: panel CLI/originator -> brand in the SMS
+    # body -> the app this number was sold under -> "UNKNOWN". Never "SMS",
+    # never "unknown", never a shortcode, never the delivery number.
+    service = normalize_app_label(app_name, sms, number,
+                                  service_hint=service_hint,
+                                  extra_hints=[get_setting('default_app')])
 
-    # FIXED: Only filter by detect_service results, NOT by app names from
-    # Ivasms originator, combos table, or admin-assigned apps
-    if not app_name and ALLOWED_SERVICES and raw_service.lower() not in ALLOWED_SERVICES:
-        logger.info(f"Filtered by service detection: {raw_service}")
-        return
-    # Log the service being used for debugging
+    # Optional brand filter. It is OFF by default: it used to drop every OTP
+    # whose sender was not in ALLOWED_SERVICES (banks, wallets, betting apps),
+    # silently killing real traffic. Turn it on only if you want that.
+    if str(get_setting('service_filter_on') or '0') == '1' and not app_name:
+        if ALLOWED_SERVICES and detect_service(sms) not in ALLOWED_SERVICES:
+            logger.info(f"Filtered by service detection: {service}")
+            return
     logger.info(f"[OTP] Processing: number={number}, service={service}, app_name={app_name}")
 
     user_id = get_user_by_number(number)
     logger.info(f"IVASMS: get_user_by_number('{number}') => {user_id}")
     try:
-        log_otp(number, otp, sms, user_id, panel="IVASMS Live")
+        log_otp(number, otp, sms, user_id, panel="IVASMS Live", app_name=service)
     except Exception as e:
         logger.error(f"log_otp failed: {e}")
-    # Credit user per-OTP price (combo-specific price, else global default)
-    per_otp = resolve_otp_price(number, app_hint=service)
-    try:
-        if not per_otp or float(per_otp) <= 0:
-            per_otp = float(get_otp_price() or 0.006)
-    except (TypeError, ValueError):
-        per_otp = float(get_otp_price() or 0.006)
-    new_balance = None
-    if user_id:
-        try:
-            new_balance = credit_user_balance(user_id, per_otp, reason="otp",
-                                              number=number, service=service, otp=otp)
-            credit_referral_otp(user_id)
-            logger.info(f"Balance credited for {user_id}: +${per_otp} -> ${new_balance}")
-        except Exception as bal_err:
-            logger.error(f"Balance credit failed for {user_id}: {bal_err}")
+
+    # Credit (combo price vs global rate, per Credit Mode) and read the new
+    # balance back, so the card below always shows the money that just landed.
+    per_otp, new_balance = credit_otp_for_user(
+        user_id, number, service=service, otp=otp, service_hint=service_hint)
 
     if user_id:
         try:
-            dm_msg, dm_kb = build_otp_card(
-                number, otp, service, iso, sms_text=sms,
-                price=per_otp, balance=new_balance)
-            _send_dm_card(user_id, dm_msg, dm_kb)
+            send_otp_card_dm(user_id, number, otp, service, iso, sms_text=sms,
+                             price=per_otp, balance=new_balance, user_id=user_id)
             logger.info(f"OTP sent to user {user_id}")
         except Exception as e:
             logger.error(f"DM failed: {e}")
 
     try:
         number_link, channel_link = _otp_group_links()
-        text, kb = build_otp_group_message(number, otp, service, iso,
-                                           number_link=number_link,
-                                           channel_link=channel_link)
+        text, kb = build_group_otp_card(number, otp, service, iso, sms_text=sms,
+                                        number_link=number_link,
+                                        channel_link=channel_link)
         send_to_telegram_group(text, otp, number, kb)
     except Exception as e:
         logger.error(f"send_to_telegram_group failed: {e}")
@@ -6523,6 +6984,8 @@ def _card_excerpt(text, limit=900):
         clean = clean[:limit].rstrip() + '...'
     return clean
 
+UNKNOWN_APP_LABEL = 'UNKNOWN'
+
 _JUNK_SERVICE_LABELS = {'unknown', 'none', 'null', 'nil', 'na', 'n/a', 'sms',
                         'info', 'notify', 'notification', 'sender', '-'}
 
@@ -6538,106 +7001,210 @@ _PRETTY_SERVICE_LABELS = {
     'paypal': 'PayPal', 'booking': 'Booking.com', 'binance': 'Binance',
     'bybit': 'Bybit', 'okx': 'OKX', 'kucoin': 'KuCoin', 'trustwallet': 'Trust Wallet',
     'imo': 'imo', 'wechat': 'WeChat', 'signal': 'Signal', 'truecaller': 'Truecaller',
+    'rebtel': 'Rebtel', 'talkatone': 'Talkatone', 'textnow': 'TextNow',
+    'textplus': 'TextPlus', 'hushed': 'Hushed', 'mtn': 'MTN', 'airtel': 'Airtel',
+    'globacom': 'Glo', '9mobile': '9mobile', 'vodacom': 'Vodacom',
+    'safaricom': 'Safaricom', 'tigo': 'Tigo', 'gtbank': 'GTBank', 'uba': 'UBA',
+    'fcmb': 'FCMB', 'opay': 'OPay', 'palmpay': 'PalmPay',
+    'moniepoint': 'Moniepoint', 'kuda': 'Kuda', 'piggyvest': 'PiggyVest',
+    'paystack': 'Paystack', 'flutterwave': 'Flutterwave', 'bolt': 'Bolt',
+    'glovo': 'Glovo', 'jumia': 'Jumia', 'dhl': 'DHL', 'fedex': 'FedEx',
+    'ups': 'UPS', 'ebay': 'eBay', 'temu': 'Temu', 'shein': 'SHEIN',
+    'walmart': 'Walmart', 'aliexpress': 'AliExpress', 'alibaba': 'Alibaba',
+    'bet9ja': 'Bet9ja', 'sportybet': 'SportyBet', '1xbet': '1xBet',
+    'megapari': 'Megapari', 'betwinner': 'Betwinner', 'melbet': 'Melbet',
+    'parimatch': 'Parimatch', '22bet': '22Bet', 'betano': 'Betano',
+    'betfair': 'Betfair', 'pokerstars': 'PokerStars', '1win': '1win',
+    'mostbet': 'Mostbet', 'cashapp': 'Cash App', 'venmo': 'Venmo',
+    'zelle': 'Zelle', 'wise': 'Wise', 'revolut': 'Revolut', 'monzo': 'Monzo',
+    'chime': 'Chime', 'metamask': 'MetaMask', 'luno': 'Luno',
+    'yellowcard': 'Yellow Card', 'stripe': 'Stripe', 'neteller': 'Neteller',
+    'skrill': 'Skrill', 'payoneer': 'Payoneer', 'coinbase': 'Coinbase',
+    'roblox': 'Roblox', 'twitch': 'Twitch', 'reddit': 'Reddit', 'steam': 'Steam',
+    'playstation': 'PlayStation', 'xbox': 'Xbox', 'zoom': 'Zoom', 'messenger': 'Messenger',
+    'truthsocial': 'Truth Social', 'tinder': 'Tinder', 'badoo': 'Badoo',
+    'bumble': 'Bumble', 'grindr': 'Grindr', 'absa': 'Absa', 'fnb': 'FNB',
+    'nedbank': 'Nedbank', 'capitec': 'Capitec', 'stanbic': 'Stanbic',
+    'ecobank': 'Ecobank', 'accessbank': 'Access Bank', 'zenithbank': 'Zenith Bank',
+    'firstbank': 'First Bank', 'wema': 'Wema Bank', 'sterlingbank': 'Sterling Bank',
+    'fidelitybank': 'Fidelity Bank', 'unionbank': 'Union Bank',
+    'polarisbank': 'Polaris Bank', 'googlevoice': 'Google Voice',
+    'boltfood': 'Bolt Food', 'stcpay': 'STC Pay', 'olx': 'OLX', 'tala': 'Tala',
 }
 
 
-def sanitize_service_label(raw, sms_text=None, number=None):
-    """Turn a panel's raw sender column into a readable app/service name.
+def is_junk_app_label(label):
+    """True for empty / placeholder / digit-only labels ("unknown", "12018...")."""
+    key = re.sub(r'\s+', ' ', str(label or '')).strip().lower()
+    if not key or key in _JUNK_SERVICE_LABELS:
+        return True
+    if not re.search(r'[A-Za-z\u0600-\u06FF]', key):
+        return True          # digits / punctuation only
+    if len(key) < 2:
+        return True
+    return False
 
-    Most panels put the *originator* in that column and sometimes it is only a
-    shortcode or the delivery number itself (e.g. `12018906517`). That value
-    used to be printed straight into the OTP card header, so the DM showed a
-    phone number where the app name belongs. Anything that is only digits, the
-    number itself, or an empty/placeholder word is treated as junk and replaced
-    by the brand detected in the SMS body, else a neutral "SMS".
-    """
+
+def _clean_raw_label(raw, number=None):
+    """Strip shortcodes / the delivery number out of a panel's sender column."""
     label = re.sub(r'\s+', ' ', str(raw or '')).strip()
     number_digits = re.sub(r'\D', '', str(number or ''))
-
-    # Drop long digit runs (shortcodes, sender IDs, full numbers).
     if label:
         digits_in_label = re.sub(r'\D', '', label)
         if digits_in_label and len(digits_in_label) >= 5:
-            stripped = re.sub(r'\d{5,}', ' ', label)
-            stripped = stripped.strip(' -_|·:.,#')
+            stripped = re.sub(r'\d{5,}', ' ', label).strip(' -_|·:.,#')
             label = stripped if stripped else ''
-
     if number_digits and label and re.sub(r'\D', '', label) == number_digits:
         label = ''
+    return '' if is_junk_app_label(label) else label
 
-    junk = (not label) or label.strip().lower() in _JUNK_SERVICE_LABELS or len(label) < 2
 
-    if junk:
-        detected = ''
-        try:
-            detected = str(detect_service(sms_text or '') or '').strip()
-        except Exception:
-            detected = ''
-        key = detected.lower().replace(' ', '')
-        if key and key not in _JUNK_SERVICE_LABELS:
-            label = _PRETTY_SERVICE_LABELS.get(key, detected.title())
-        else:
-            label = 'SMS'
-
-    if label.islower():
-        label = label[:1].upper() + label[1:]
+def _pretty_label(label):
+    """'whatsapp' / 'WHATSAPP' -> 'WhatsApp'; unknown brands keep their casing."""
+    label = re.sub(r'\s+', ' ', str(label or '')).strip(' -_|·:.,#')
+    if not label:
+        return ''
+    key = label.lower().replace(' ', '').replace('.', '')
+    if key in _PRETTY_SERVICE_LABELS:
+        return _PRETTY_SERVICE_LABELS[key]
+    if label.islower() or label.isupper():
+        label = label[:1].upper() + label[1:].lower() if label.isupper() else label[:1].upper() + label[1:]
     return label[:24]
 
 
-def _card_money(number, app_hint=None):
-    """(price, balance) for the number's owner; (None, None) when unmatched."""
+def normalize_app_label(raw=None, sms_text=None, number=None, extra_hints=None,
+                        use_stock=True, service_hint=None,
+                        panel_service_override=None):
+    """The single source of truth for an app/service name.
+
+    Chain (first real hit wins):
+      1. the admin's override for this panel (if any)
+      2. the panel's own CLI / sender / originator column
+      3. `service_hint` — the same field, passed in by the poller
+      4. the brand named inside the SMS body
+      5. the app the number was sold under (combos / stock)
+      6. extra caller hints (admin default app, folder app, ...)
+      7. "UNKNOWN" — never "SMS", never a phone number, never empty
+
+    Getting this right matters twice: the card shows the name, and the OTP
+    price is matched on it, so a wrong label used to under-credit users.
+    """
+    override = _clean_raw_label(panel_service_override, number)
+    if override:
+        return _pretty_label(override)
+
+    for candidate in (raw, service_hint):
+        label = _clean_raw_label(candidate, number)
+        if label:
+            return _pretty_label(label)
+
+    detected = ''
+    try:
+        detected = detect_service(sms_text or '')
+    except Exception:
+        detected = ''
+    if detected:
+        return _pretty_label(detected)
+
+    if use_stock and number:
+        try:
+            stock_app = get_app_for_number(number)
+        except Exception:
+            stock_app = ''
+        stock_app = _clean_raw_label(stock_app, number)
+        if stock_app:
+            return _pretty_label(stock_app)
+
+    for hint in (extra_hints or []):
+        hint_clean = _clean_raw_label(hint, number)
+        if hint_clean:
+            return _pretty_label(hint_clean)
+
+    return UNKNOWN_APP_LABEL
+
+
+def resolve_otp_service(sms, number=None):
+    """App name for one parsed panel row.
+
+    Panels put the real service in their CLI/sender/originator column far more
+    often than inside the SMS body, so that column is tried first and the body
+    is only a fallback. Never returns a blank or a digit blob.
+    """
+    if not isinstance(sms, dict):
+        return UNKNOWN_APP_LABEL
+    num = number or sms.get('phone') or sms.get('number') or ''
+    hint = (sms.get('service_hint') or sms.get('sender') or sms.get('cli')
+            or sms.get('originator') or sms.get('client') or '')
+    return normalize_app_label(
+        sms.get('service'), sms.get('full_text') or sms.get('message'), num,
+        service_hint=hint,
+        panel_service_override=sms.get('service_override'),
+        extra_hints=[get_setting('default_app')])
+
+
+def sanitize_service_label(raw, sms_text=None, number=None):
+    """Backwards-compatible wrapper (no stock lookup — panel parsers call this
+    once per row, so it stays a pure string operation)."""
+    return normalize_app_label(raw, sms_text, number, use_stock=False)
+
+
+def _card_money(number, app_hint=None, user_id=None):
+    """(price, balance) for the user who owns this OTP.
+
+    `user_id` is the user we just credited — preferred over re-resolving the
+    owner from assigned_number, which comes back empty as soon as an admin
+    clears an assignment (that is how a paid OTP could show no money at all).
+    """
     try:
         digits = re.sub(r'\D', '', str(number or ''))
-        if not digits:
-            return None, None
-        uid = get_user_by_number(digits)
+        uid = user_id
+        if not uid:
+            if not digits:
+                return None, None
+            uid = get_user_by_number(digits)
         if not uid:
             return None, None
-        return resolve_otp_price(digits, app_hint=app_hint), get_balance(uid)
+        return resolve_credit_price(digits, app_hint=app_hint), get_balance(uid)
     except Exception as e:
         logger.debug(f"otp card money lookup failed: {e}")
         return None, None
 
-def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
-                   price=None, balance=None, number_link=None, channel_link=None,
-                   app_hint=None):
-    """Build the Matrixx OTP card that lands in the user's **DM**.
+def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
+                    price=None, balance=None, app_hint=None, user_id=None,
+                    for_group=False, number_link=None, channel_link=None,
+                    header=None, lang=None):
+    """(text, keyboard, plain fallback) for one OTP card.
 
-    The group keeps the shared default layout
-    (premium_emoji.build_otp_group_message); this card is DM-only, so it can
-    carry premium emoji freely: fire instead of "VIP", a premium flag, and the
-    full number (mask=none) instead of the watermarked group number.
+    The layout is fixed by the reference design:
+
+        [fire] [flag] NG +2348012345678 WhatsApp 23:41:07 #EN
+
+    DM carries three buttons (copy / added / balance); the group carries the
+    copy button only, because balances are private.
     """
-    if not _card_flag('otp_card_on'):
-        # Card switched off: still DM the shared format rather than going silent.
-        return build_otp_group_message(number, otp,
-                                       sanitize_service_label(service, sms_text, number), iso,
-                                       number_link=number_link,
-                                       channel_link=channel_link)
-
     otp_plain = str(otp or '').strip()
     has_code = otp_plain.upper() not in _NO_CODE_VALUES
     iso_v = str(iso or '').strip().upper() or 'UN'
-    # Never let a raw shortcode/sender number masquerade as the app name.
-    svc = sanitize_service_label(service, sms_text, number)
-    header = str(_card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
-    lang = str(_card_setting('otp_card_lang') or 'EN').strip().upper().lstrip('#') or 'EN'
-    mask_style = str(_card_setting('otp_card_mask') or 'none')
+    svc = normalize_app_label(service, sms_text, number,
+                              extra_hints=[get_setting('default_app')])
+    header = str(header or _card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
+    lang = str(lang or _card_setting('otp_card_lang') or 'EN').strip().upper().lstrip('#') or 'EN'
 
-    # --- header line: fire | flag | ISO | number | service | time | #lang
-    # Plain HTML (no <pre>): premium <tg-emoji> tags are legal here, and the
-    # monospace box is what made the DM look like a quoted group post.
+    digits = re.sub(r'\D', '', str(number or ''))
+    full_number = ('+' + digits) if digits else str(number or '').strip()
+
     try:
         flag = country_flag(number)
     except Exception:
         flag = ''
 
+    # --- heading: fire, premium flag, ISO, full number, service, time, #lang
     line_parts = [pe('fire', '\U0001F525')]
     if flag:
         line_parts.append(flag)
     line_parts.append(html_mod.escape(iso_v))
-    if _card_flag('otp_card_show_number'):
-        line_parts.append(html_mod.escape(otp_mask_number(number, mask_style)))
+    if _card_flag('otp_card_show_number') and full_number:
+        line_parts.append(html_mod.escape(full_number))
     if _card_flag('otp_card_show_app'):
         line_parts.append(html_mod.escape(svc))
     if _card_flag('otp_card_show_time'):
@@ -6645,66 +7212,56 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
     line_parts.append(html_mod.escape('#' + lang))
     text = ' '.join(p for p in line_parts if p)
 
-    # --- money must be resolved BEFORE the text is assembled. It used to be
-    # looked up only for the buttons, so the message body had no amount at all
-    # (and a failed credit left the balance blank inside the card).
-    money_on = _card_flag('otp_card_money')
-    if money_on and (price is None or balance is None or not balance):
-        live_price, live_balance = _card_money(number, app_hint=app_hint or svc)
+    # --- money is resolved BEFORE anything is rendered, and only for the DM.
+    money_on = (not for_group) and _card_flag('otp_card_money')
+    if money_on and (price is None or not balance):
+        live_price, live_balance = _card_money(number, app_hint=app_hint or svc,
+                                               user_id=user_id)
         if price is None:
             price = live_price
-        if balance is None or (not balance and live_balance is not None):
+        if not balance and live_balance is not None:
             balance = live_balance
 
-    # --- the code lives in the BODY as well as on the copy button: clients that
-    # drop/reject the inline keyboard used to show nothing but the header line.
+    # Plain-text twin: same line plus the code and the money. Only used when
+    # Telegram rejects the styled card, so a dropped keyboard can never cost
+    # the user the code.
+    fb_parts = [strip_html_tags(text)]
     if has_code:
-        text += ("\n" + pe('key', '\U0001F511') + " <b>CODE</b>  <code>"
-                 + html_mod.escape(otp_plain) + "</code>")
+        fb_parts.append("CODE: " + otp_plain)
+    if money_on and price is not None:
+        fb_parts.append("ADDED: +" + (_fmt_money(price) or '0.000'))
+    if money_on and balance is not None:
+        fb_parts.append("BAL: " + (_fmt_money(balance) or '0.000'))
+    fallback = "\n".join(p for p in fb_parts if p)
 
-    money_bits = []
-    if money_on:
-        try:
-            if price is not None:
-                money_bits.append("<b>ADDED</b> +" + format(float(price), '.3f'))
-        except (TypeError, ValueError):
-            pass
-        try:
-            if balance is not None:
-                money_bits.append("<b>BAL</b> " + format(float(balance), '.3f'))
-        except (TypeError, ValueError):
-            pass
-    if money_bits:
-        text += "\n" + pe('dollar', '\U0001F4B5') + " " + "  |  ".join(money_bits)
-
-    # --- no code in the SMS: post the whole message instead of "N/A"
-    if not has_code and _card_flag('otp_card_full_sms'):
-        body = _card_excerpt(sms_text) or 'No SMS body received.'
-        text += ("\n" + pe('warning', '\u26a0\ufe0f') + " <b>NO CODE FOUND \u2014 FULL SMS</b>\n"
-                 + "<blockquote>" + html_mod.escape(body) + "</blockquote>")
-
+    # Button 1 — fire icon, the ISO and the panel brand, exactly like the
+    # reference card. Its copy_text is the OTP itself, so a tap puts the code
+    # on the clipboard even when the client drops the message body.
+    copy_label = iso_v + " | " + header
     markup = types.InlineKeyboardMarkup()
-    copy_payload = otp_plain if has_code else ''  # nothing to copy without a code
-    if _card_flag('otp_card_copy') and copy_payload:
-        markup.row(ibtn(iso_v + " | " + header, copy_text_str=copy_payload,
+    # The copy button is mandatory in groups: it is the only place the code
+    # appears there, so switching it off must not blank the whole group post.
+    if has_code and (for_group or _card_flag('otp_card_copy')):
+        markup.row(ibtn(copy_label, copy_text_str=otp_plain,
                         style="success", icon="fire"))
 
     if money_on:
         money_cells = []
         try:
             if price is not None:
-                money_cells.append(ibtn("Added +" + format(float(price), '.3f'),
+                money_cells.append(ibtn("Added +" + _fmt_money(price),
                                         callback_data="otp_card_money",
                                         style="primary", icon="dollar"))
         except (TypeError, ValueError):
             pass
         try:
             if balance is not None:
-                money_cells.append(ibtn("Bal " + format(float(balance), '.3f'),
+                money_cells.append(ibtn("Bal " + _fmt_money(balance),
                                         callback_data="otp_card_money",
                                         style="danger", icon="dollar"))
         except (TypeError, ValueError):
             pass
+        # Added and Bal side by side, like the reference card.
         if money_cells:
             markup.row(*money_cells)
 
@@ -6715,7 +7272,48 @@ def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
 
     kb = markup.to_dict()
     if not kb.get("inline_keyboard"):
-        kb = None  # empty markup makes Telegram reject the DM
+        kb = None  # an empty markup makes Telegram reject the message
+    return text, kb, fallback
+
+
+def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
+                   price=None, balance=None, number_link=None, channel_link=None,
+                   app_hint=None, user_id=None):
+    """DM OTP card — reference layout: one heading line, three buttons."""
+    if not _card_flag('otp_card_on'):
+        # Card switched off: still DM the shared format rather than going silent.
+        return build_otp_group_message(
+            number, otp, sanitize_service_label(service, sms_text, number), iso,
+            number_link=number_link, channel_link=channel_link)
+    text, kb, _fallback = _otp_card_parts(
+        number, otp, service, iso, sms_text=sms_text, price=price,
+        balance=balance, app_hint=app_hint, user_id=user_id, for_group=False,
+        number_link=number_link, channel_link=channel_link)
+    return text, kb
+
+
+def send_otp_card_dm(chat_id, number, otp, service=None, iso=None, *, sms_text=None,
+                     price=None, balance=None, app_hint=None, user_id=None,
+                     number_link=None, channel_link=None):
+    """Build + send the DM card, with a text fallback that keeps code and money."""
+    text, kb = build_otp_card(number, otp, service, iso, sms_text=sms_text,
+                              price=price, balance=balance,
+                              number_link=number_link,
+                              channel_link=channel_link,
+                              app_hint=app_hint, user_id=user_id)
+    _t, _kb, fallback = _otp_card_parts(
+        number, otp, service, iso, sms_text=sms_text, price=price,
+        balance=balance, app_hint=app_hint, user_id=user_id, for_group=False,
+        number_link=number_link, channel_link=channel_link)
+    return _send_dm_card(chat_id, text, kb, fallback_text=fallback)
+
+
+def build_group_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
+                         number_link=None, channel_link=None):
+    """Group post: same heading line, single copy button, never any money."""
+    text, kb, _fallback = _otp_card_parts(
+        number, otp, service, iso, sms_text=sms_text, for_group=True,
+        number_link=number_link, channel_link=channel_link)
     return text, kb
 
 
@@ -6748,28 +7346,29 @@ def _plain_kb(kb):
         return None
 
 
-def _send_dm_card(chat_id, text, kb=None):
+def _send_dm_card(chat_id, text, kb=None, fallback_text=None):
     """Send the DM OTP card, degrading step by step until it lands.
 
     Order of attempts:
       1. HTML + full keyboard (copy button, styles, premium icons)
-      2. HTML + simplified keyboard
-      3. plain text + full keyboard
-      4. plain text + simplified keyboard
-      5. plain text, no keyboard at all
-    The code and the money are printed in the message body too, so even the last
-    attempt still delivers what the user actually came for.
+      2. HTML + simplified keyboard + code line
+      3. plain text + full keyboard + code line
+      4. plain text + simplified keyboard + code line
+      5. plain text only, carrying code + money
+    `fallback_text` is the plain twin built with the card, so a client that
+    rejects the keyboard and the premium emoji still receives the code.
     """
     if not text:
         return False
     plain = strip_html_tags(text)
+    rich = fallback_text or plain
     plain_kb = _plain_kb(kb)
     attempts = [
         ("html+kb", "HTML", text, kb),
-        ("html+kb-plain", "HTML", text, plain_kb),
-        ("text+kb", None, plain, kb),
-        ("text+kb-plain", None, plain, plain_kb),
-        ("text", None, plain, None),
+        ("html+kb-plain", "HTML", rich, plain_kb),
+        ("text+kb", None, rich, kb),
+        ("text+kb-plain", None, rich, plain_kb),
+        ("text", None, rich, None),
     ]
     seen = set()
     for tag, mode, body, markup in attempts:
@@ -7103,10 +7702,13 @@ class ChoiceSMSForwarder:
             else:
                 otp = m.group(1)
 
-        # Service
+        # Service. `raw_cli` is the panel's own CLI / sender / originator
+        # column — the most reliable app name there is.
         service = "Unknown"
+        raw_cli = ''
         if cli_val and cli_val not in ('None', 'null', ''):
             service = cli_val.strip()
+            raw_cli = service
 
         # Phone
         phone = number_val if number_val and number_val not in ('None', 'null', '') else "N/A"
@@ -7126,6 +7728,7 @@ class ChoiceSMSForwarder:
             'phone': phone,
             'country': country,
             'full_text': sms_val[:500],
+            'service_hint': raw_cli,
             'timestamp': ts,
         }
 
@@ -7347,8 +7950,10 @@ class ChoiceSMSForwarder:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_group_message(
-                        sms.get('phone'), otp_plain, sms.get('service'), iso,
+                    _svc = resolve_otp_service(sms)
+                    msg, kb = build_group_otp_card(
+                        sms.get('phone'), otp_plain, _svc, iso,
+                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -7371,24 +7976,19 @@ class ChoiceSMSForwarder:
                             matched_user = get_user_by_number(phone_digits)
                             if matched_user:
                                 try:
-                                    # Credit first so balance shows in DM
-                                    per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
-                                    new_balance = 0.0
-                                    try:
-                                        new_balance = credit_user_balance(
-                                            matched_user, per_otp, reason="otp",
-                                            number=phone_digits, service=sms.get('service'),
-                                            otp=otp_plain)
-                                        credit_referral_otp(matched_user)
-                                        logger.info(f"Choice SMS: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
-                                    except Exception as bal_err:
-                                        logger.error(f"Choice SMS: Balance credit failed for {matched_user}: {bal_err}")
-                                    dm_msg, dm_kb = build_otp_card(
-                                        sms.get('phone'), otp_plain,
-                                        sms.get('service'), iso,
+                                    # Credit first so the balance on the card is
+                                    # the one this OTP produced.
+                                    per_otp, new_balance = credit_otp_for_user(
+                                        matched_user, phone_digits, service=_svc,
+                                        otp=otp_plain,
+                                        service_hint=sms.get('service_hint'),
+                                        sms_text=sms.get('full_text'))
+                                    send_otp_card_dm(
+                                        matched_user, sms.get('phone'), otp_plain,
+                                        _svc, iso,
                                         sms_text=sms.get('full_text'),
-                                        price=per_otp, balance=new_balance)
-                                    _send_dm_card(matched_user, dm_msg, dm_kb)
+                                        price=per_otp, balance=new_balance,
+                                        user_id=matched_user)
                                     logger.info(f"Choice SMS: DM sent to user {matched_user} for number {phone_digits}")
                                 except Exception as dm_err:
                                     logger.error(f"Choice SMS: DM to {matched_user} failed: {dm_err}")
@@ -7408,7 +8008,7 @@ class ChoiceSMSForwarder:
                         except Exception:
                             _log_owner = None
                         log_otp(_log_num, otp_display, sms.get('full_text', ''), _log_owner,
-                                panel="Choice SMS")
+                                panel="Choice SMS", app_name=_svc)
                     except Exception as log_err:
                         logger.error(f"Choice SMS: log_otp failed: {log_err}")
 
@@ -8326,6 +8926,7 @@ class SMSPanelForwarder:
                 continue
             phone = number_val if number_val not in ("None", "null", "") else "N/A"
             service = cli_val.strip() if cli_val and cli_val not in ("None", "null", "") else "Unknown"
+            raw_cli = service if service != "Unknown" else ""
             country = "Unknown"
             country_m = re.match(r'([A-Za-z]+)', country_val)
             if country_m:
@@ -8358,6 +8959,7 @@ class SMSPanelForwarder:
                 'phone': phone,
                 'country': country,
                 'full_text': sms_val[:500],
+                'service_hint': raw_cli,
                 'timestamp': ts if ts else date_val,
             })
         return results
@@ -8618,10 +9220,12 @@ class SMSPanelForwarder:
             phone = m.group(0) if m else "N/A"
         phone = re.sub(r'\D', '', phone) if phone != "N/A" else "N/A"
         service = "Unknown"
+        raw_cli = ''
         if isinstance(data, dict):
             for k in ("cli", "service", "sender", "from_name", "app"):
                 if data.get(k):
                     service = str(data[k]).strip()
+                    raw_cli = service
                     break
         country = "Unknown"
         if phone != "N/A":
@@ -8634,6 +9238,7 @@ class SMSPanelForwarder:
             'phone': phone,
             'country': country,
             'full_text': body[:500],
+            'service_hint': raw_cli,
             'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
@@ -9009,8 +9614,10 @@ class SMSPanelForwarder:
                 otp = m4.group(1)
 
         service = "Unknown"
+        raw_cli = ''
         if cli_val and cli_val not in ('None', 'null', ''):
             service = cli_val.strip()
+            raw_cli = service
         phone = number_val if number_val and number_val not in ('None', 'null', '') else "N/A"
         country = "Unknown"
         country_m = re.match(r'([A-Za-z]+)', range_val)
@@ -9023,6 +9630,7 @@ class SMSPanelForwarder:
             'phone': phone,
             'country': country,
             'full_text': sms_val[:500],
+            'service_hint': raw_cli,
             'timestamp': ts,
         }
 
@@ -9195,8 +9803,10 @@ class SMSPanelForwarder:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
                     iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
                     number_link, channel_link = _otp_group_links()
-                    msg, kb = build_otp_group_message(
-                        sms.get('phone'), otp_plain, sms.get('service'), iso,
+                    _svc = resolve_otp_service(sms)
+                    msg, kb = build_group_otp_card(
+                        sms.get('phone'), otp_plain, _svc, iso,
+                        sms_text=sms.get('full_text'),
                         number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
@@ -9212,28 +9822,23 @@ class SMSPanelForwarder:
                             sent += 1
 
                     # Match number to user and DM
+                    _svc = resolve_otp_service(sms)
                     phone_digits = re.sub(r'\D', '', sms.get('phone', ''))
                     if phone_digits and phone_digits != 'N/A':
                         matched_user = get_user_by_number(phone_digits)
                         if matched_user:
                             try:
-                                per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
-                                new_balance = 0.0
-                                try:
-                                    new_balance = credit_user_balance(
-                                        matched_user, per_otp, reason="otp",
-                                        number=phone_digits, service=sms.get('service'),
-                                        otp=otp_plain)
-                                    credit_referral_otp(matched_user)
-                                    logger.info(f"Panel [{self.name}]: Balance credited for {matched_user}: +${per_otp} -> ${new_balance}")
-                                except Exception as bal_err:
-                                    logger.error(f"Panel [{self.name}]: Balance credit failed for {matched_user}: {bal_err}")
-                                dm_msg, dm_kb = build_otp_card(
-                                    sms.get('phone'), otp_plain,
-                                    sms.get('service'), iso,
+                                per_otp, new_balance = credit_otp_for_user(
+                                    matched_user, phone_digits, service=_svc,
+                                    otp=otp_plain,
+                                    service_hint=sms.get('service_hint'),
+                                    sms_text=sms.get('full_text'))
+                                send_otp_card_dm(
+                                    matched_user, sms.get('phone'), otp_plain,
+                                    _svc, iso,
                                     sms_text=sms.get('full_text'),
-                                    price=per_otp, balance=new_balance)
-                                _send_dm_card(matched_user, dm_msg, dm_kb)
+                                    price=per_otp, balance=new_balance,
+                                    user_id=matched_user)
                             except Exception as dm_err:
                                 logger.error(f"Panel [{self.name}] DM failed: {dm_err}")
 
@@ -9248,7 +9853,7 @@ class SMSPanelForwarder:
                         except Exception:
                             _log_owner = None
                         log_otp(_log_num, otp_display, sms.get('full_text', ''), _log_owner,
-                                panel=self.name)
+                                panel=self.name, app_name=_svc)
                     except:
                         pass
 
@@ -9769,7 +10374,13 @@ def show_user_services(chat_id):
     markup.add(ibtn("Cancel", callback_data="close_menu", style="danger", icon="cross"))
     bot.send_message(chat_id, f"{pe('star', '⭐')} <b>SELECT SERVICE</b>", parse_mode="HTML", reply_markup=markup)
 
-def show_traffic(chat_id):
+def show_traffic(chat_id, message_id=None, note=None):
+    """Traffic screen.
+
+    Refresh used to post a brand-new message every tap while the old one
+    stayed put, so the chat filled with stale traffic snapshots. With a
+    message_id it edits in place instead.
+    """
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     # Admin-configured traffic rates
@@ -9815,9 +10426,21 @@ def show_traffic(chat_id):
                  + " | Share: <b>" + format(pct, '.1f') + "%</b>"
                  + rate_disp
                  + " | " + grade_emoji(grade) + grade + "\n")
+    if note:
+        text += "\n" + note
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Refresh", callback_data="refresh_traffic", style="success", icon="refresh"))
+    if is_admin(chat_id):
+        markup.add(ibtn("Repair App Names", callback_data="traffic_repair",
+                        style="primary", icon="wrench"))
     markup.add(ibtn("Close", callback_data="nav_back", style="danger", icon="back"))
+    if message_id:
+        try:
+            bot.edit_message_text(text, chat_id, message_id, parse_mode="HTML",
+                                  reply_markup=markup)
+            return
+        except Exception as e:
+            logger.debug(f"traffic edit fell back to send: {e}")
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 def show_2fa_menu(chat_id):
@@ -10519,7 +11142,19 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         show_stock_info(chat_id)
         return
     if data == "refresh_traffic":
-        show_traffic(chat_id)
+        show_traffic(chat_id, msg_id)
+        return
+
+    if data == "traffic_repair":
+        if not is_admin(chat_id):
+            bot.answer_callback_query(call.id, "Admin only.", show_alert=True)
+            return
+        st = backfill_app_labels()
+        note = (pe('checkmark', '\u2705') + " <b>App names repaired</b> \u2014 "
+                + f"OTP log: {st.get('otp_logs', 0)} \u00b7 "
+                + f"routes: {st.get('events', 0)} \u00b7 "
+                + f"totals: {st.get('log_rows', 0)}")
+        show_traffic(chat_id, msg_id, note=note)
         return
 
     if data == "2fa_generate":
@@ -11222,6 +11857,10 @@ EDITABLE_SETTINGS = {
     'otp_card_header': ('OTP Card Header', 'str'),
     'otp_card_lang': ('OTP Card Language Tag', 'str'),
     'traffic_window_minutes': ('Traffic Window (minutes)', 'int'),
+    'credit_mode': ('Credit Mode (max / combo)', 'str'),
+    'credit_dedupe': ('Credit Dedupe (1 on / 0 off)', 'int'),
+    'service_filter_on': ('Service Filter (1 on / 0 off)', 'int'),
+    'default_app': ('Default App Name', 'str'),
     'rate_limit_per_hour': ('Rate Limit: Max Numbers/Hour', 'int'),
 }
 
@@ -12292,6 +12931,15 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         )
         return
 
+    if data == "admin_toggle_credit_mode":
+        set_setting('credit_mode', 'combo' if get_credit_mode() == 'max' else 'max')
+        data = "admin_settings"
+
+    if data == "admin_toggle_service_filter":
+        set_setting('service_filter_on',
+                    '0' if str(get_setting('service_filter_on') or '0') == '1' else '1')
+        data = "admin_settings"
+
     if data == "admin_settings":
         user_states.pop(chat_id, None)
         rt_otp = get_setting('realtime_otp_admin') == '1'
@@ -12299,6 +12947,12 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         rt_style = "success" if rt_otp else "danger"
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(ibtn(f"Price per OTP (${get_otp_price():.4f})", callback_data="admin_set_otp_price", style="success", icon="dollar"))
+        _cm = get_credit_mode()
+        markup.add(ibtn(f"Credit Mode [{_cm.upper()}]", callback_data="admin_toggle_credit_mode", style="success", icon="dollar"))
+        _sf = str(get_setting('service_filter_on') or '0') == '1'
+        markup.add(ibtn(f"Service Filter [{'ON' if _sf else 'OFF'}]",
+                        callback_data="admin_toggle_service_filter",
+                        style="success" if _sf else "danger", icon="lock"))
         markup.add(ibtn("Cooldown", callback_data="admin_set_cooldown", style="primary", icon="wrench"))
         markup.add(ibtn("Num per Request", callback_data="admin_set_num_req", style="primary", icon="phone"))
         markup.add(ibtn("Support Link", callback_data="admin_set_support", style="primary", icon="support"))
@@ -14102,6 +14756,18 @@ def periodic_cleanup():
         except Exception as e:
             logger.error(f"Periodic cleanup error: {e}")
 
+def _run_label_backfill_once():
+    """Repair legacy "unknown" app names once, in the background."""
+    try:
+        if str(get_setting('app_labels_v2_done') or '') == '1':
+            return
+        st = backfill_app_labels()
+        set_setting('app_labels_v2_done', '1')
+        logger.info(f"[LABELS] one-time repair finished: {st}")
+    except Exception as e:
+        logger.warning(f"[LABELS] one-time repair skipped: {e}")
+
+
 def main():
     # Log DB status on startup
     try:
@@ -14111,6 +14777,7 @@ def main():
     except Exception as e:
         logger.warning(f"Startup DB check failed: {e}")
 
+    threading.Thread(target=_run_label_backfill_once, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=start_choice_sms, daemon=True).start()
     threading.Thread(target=periodic_cleanup, daemon=True).start()
