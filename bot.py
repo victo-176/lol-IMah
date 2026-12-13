@@ -7179,15 +7179,15 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                     header=None, lang=None):
     """(text, keyboard, plain fallback) for one OTP card.
 
-    Group reference (screenshot):
-        🔥 🇳🇬 #NG 🔥 +2347○○○○○6173
-        [success] 🔥 GoldPari | ks4va7   ← copy OTP
-        [primary] NUMBER | CHANNEL
+    GROUP (HelaBet reference):
+        🇳🇬 #NG 🔥 +2347○○○○○2781          10:53 AM
+        [green]  🔥  HelaBet | 177044        ← copy OTP
+        [blue]   NUMBER  |  CHANNEL
 
-    DM reference (screenshot):
-        🔥 🇳🇬 #NG 🔥 +234… AppName
-        [success] 🔥 NG | Matrixx       ← copy OTP
-        [primary] Added +0.012 | [danger] Bal 38.771
+    DM reward:
+        🔥 🇳🇬 #NG 🔥 +234…  AppName
+        [green]  🔥  NG | Matrixx            ← copy OTP
+        [blue]   Added +0.012  |  [red] Bal …
     """
     otp_plain = str(otp or '').strip()
     has_code = otp_plain.upper() not in _NO_CODE_VALUES
@@ -7199,14 +7199,11 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
 
     digits = re.sub(r'\D', '', str(number or ''))
     full_number = ('+' + digits) if digits else str(number or '').strip()
-    # Group posts mask the middle of the number for privacy (reference card).
+
+    # Group: mask middle digits (HelaBet card style)
     if for_group and digits and len(digits) >= 10:
         try:
-            display_number = mask_number('+' + digits if not str(number).startswith('+') else str(number))
-            # Prefer a middle-dot style mask when mask_number is plain
-            if '•' not in display_number and '○' not in display_number:
-                core = digits
-                display_number = '+' + core[:4] + '○○○○○' + core[-4:]
+            display_number = mask_number(full_number)
         except Exception:
             display_number = full_number
     else:
@@ -7217,22 +7214,35 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     except Exception:
         flag = ''
 
-    # Top line: pe(fire) + flag + #ISO + pe(fire) + number + app (+ time)
     fire = pe('fire', '\U0001F525')
-    line_parts = [fire]
-    if flag:
-        line_parts.append(flag)
-    line_parts.append(html_mod.escape('#' + iso_v))
-    line_parts.append(fire)
-    if _card_flag('otp_card_show_number') and display_number:
-        line_parts.append('<code>' + html_mod.escape(display_number) + '</code>')
-    if _card_flag('otp_card_show_app') and svc:
-        line_parts.append('<b>' + html_mod.escape(svc) + '</b>')
-    if _card_flag('otp_card_show_time'):
-        line_parts.append(datetime.now().strftime('%H:%M'))
-    text = ' '.join(p for p in line_parts if p)
+    time_s = datetime.now().strftime('%H:%M')
 
-    # --- money is resolved BEFORE anything is rendered, and only for the DM.
+    if for_group:
+        # Header only: flag  #ISO  🔥  masked_number   [time]
+        # App lives on the green copy button, not the text line.
+        line_parts = []
+        if flag:
+            line_parts.append(flag)
+        line_parts.append(html_mod.escape('#' + iso_v))
+        line_parts.append(fire)
+        if _card_flag('otp_card_show_number') and display_number:
+            line_parts.append('<code>' + html_mod.escape(display_number) + '</code>')
+        if _card_flag('otp_card_show_time'):
+            line_parts.append(time_s)
+        text = ' '.join(p for p in line_parts if p)
+    else:
+        # DM: 🔥  flag  #ISO  🔥  full_number  AppName
+        line_parts = [fire]
+        if flag:
+            line_parts.append(flag)
+        line_parts.append(html_mod.escape('#' + iso_v))
+        line_parts.append(fire)
+        if _card_flag('otp_card_show_number') and display_number:
+            line_parts.append('<code>' + html_mod.escape(display_number) + '</code>')
+        if _card_flag('otp_card_show_app') and svc:
+            line_parts.append('<b>' + html_mod.escape(svc) + '</b>')
+        text = ' '.join(p for p in line_parts if p)
+
     money_on = (not for_group) and _card_flag('otp_card_money')
     if money_on and (price is None or balance is None):
         live_price, live_balance = _card_money(number, app_hint=app_hint or svc,
@@ -7242,7 +7252,6 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         if balance is None and live_balance is not None:
             balance = live_balance
 
-    # Plain-text twin: same line plus the code and the money.
     fb_parts = [strip_html_tags(text)]
     if has_code:
         fb_parts.append("CODE: " + otp_plain)
@@ -7255,17 +7264,16 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     markup = types.InlineKeyboardMarkup()
 
     # Copy button
-    # Group: AppName | OTP   (matches GoldPari | ks4va7)
-    # DM:    ISO | Header    (matches NG | Matrixx)
     if has_code and (for_group or _card_flag('otp_card_copy')):
         if for_group:
+            # HelaBet | 177044
             copy_label = (str(svc or 'OTP')[:28] + " | " + otp_plain)[:64]
         else:
+            # NG | Matrixx
             copy_label = (iso_v + " | " + header)[:64]
         markup.row(ibtn(copy_label, copy_text_str=otp_plain,
                         style="success", icon="fire"))
 
-    # DM money row: Added + Bal side by side
     if money_on:
         money_cells = []
         try:
@@ -7285,7 +7293,6 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         if money_cells:
             markup.row(*money_cells)
 
-    # Group: NUMBER | CHANNEL always (reference layout)
     if for_group:
         n_link = number_link or get_setting('number_link') or get_setting('bot_link') or ''
         c_link = channel_link or get_setting('channel_link') or ''
