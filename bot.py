@@ -19,9 +19,12 @@ import threading
 import traceback
 import logging
 import random
+import string
 import urllib.request
 import urllib.error
+import urllib.parse
 import requests
+import hashlib
 import uuid
 import copy
 import shutil
@@ -50,16 +53,37 @@ except ImportError:
 # no-captcha login, REST API (auto-detects augestel_iprn / crapi /
 # query_token / bearer_json) and live WebSocket panels. Kept in a standalone
 # module so the builders are reusable and self-test (python3 all_formats.py).
-from all_formats import (
-    api_auth_headers,
-    api_request_params,
-    build_api_panel_config,
-    build_login_panel_config,
-    build_socket_panel_config,
-    detect_api_style,
-    resolve_signin_url,
-    wizard_start,
-)
+try:
+    from all_formats import (
+        api_auth_headers,
+        api_request_params,
+        build_api_panel_config,
+        build_login_panel_config,
+        build_socket_panel_config,
+        detect_api_style,
+        resolve_signin_url,
+        wizard_start,
+    )
+    ALL_FORMATS_OK = True
+except Exception as _e:
+    logging.error(f"all_formats missing: {_e}")
+    ALL_FORMATS_OK = False
+
+    def _af_missing(*_a, **_kw):
+        raise RuntimeError("all_formats missing")
+
+    api_auth_headers = _af_missing
+    api_request_params = _af_missing
+    build_api_panel_config = _af_missing
+    build_login_panel_config = _af_missing
+    build_socket_panel_config = _af_missing
+    detect_api_style = _af_missing
+    wizard_start = _af_missing
+
+    def resolve_signin_url(url, *_a, **_kw):
+        # Degraded but harmless: the login URL is already the POST target
+        # for most panels, so the wizard can still resolve a step later.
+        return url
 
 # =========================== CONFIGURATION ===========================
 # Bot token stored base64-encoded to avoid a plain-text token in source.
@@ -869,13 +893,15 @@ def _btn_text_and_icon(text, icon, icon_id):
     if isinstance(text, str):
         text = _BTN_STRIP_RE.sub(r'\1', text)
     if icon_id is None:
-        icon_id = premium_icon(icon)
-    if icon_id is None:
-        icon_id = _derive_icon_id(text)
+        icon_id = premium_icon(icon) or _derive_icon_id(text)
+    # The label's own leading glyph is always dropped once an icon is set:
+    # matching on id equality left the dup in place whenever the caller's
+    # icon name ("phone") mapped to a different id than the label's emoji
+    # sent the button out with two glyphs. Never empty the label, though.
     if icon_id and isinstance(text, str) and _BODY_EMOJI_RE is not None:
         lead = text.lstrip()
         m = _BODY_EMOJI_RE.match(lead)
-        if m and PREMIUM_BODY_IDS.get(m.group(0)) == icon_id:
+        if m:
             rest = lead[m.end():].lstrip(" \t\u2013\u2014-|\u00b7:")
             if rest:
                 text = rest
@@ -1723,7 +1749,7 @@ def toggle_remove_cc(user_id):
 
 def is_banned(user_id):
     user = get_user(user_id)
-    return bool(user) and len(user) > 6 and user[6] == 1
+    return user and user[6] == 1
 
 def ban_user(user_id):
     # FIXED: Admin can never be banned
@@ -2205,8 +2231,7 @@ def credit_unmatched_otp():
     primary admin id and shown in the admin panel's OTP breakdown.
     """
     try:
-        _admins = get_all_admins()
-        admin_id = _admins[0] if _admins else ADMIN_ID
+        admin_id = get_all_admins()[0] if get_all_admins() else ADMIN_ID
     except Exception:
         admin_id = ADMIN_ID
     try:
@@ -2249,12 +2274,9 @@ def get_otp_logs_for_number(number, limit=5):
 
 def get_total_otp_count():
     conn = sqlite3.connect(DB_PATH)
-    try:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM otp_logs")
-        return c.fetchone()[0] or 0
-    finally:
-        conn.close()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM otp_logs")
+    return c.fetchone()[0] or 0
 
 def log_traffic(app_name, country):
     """Record one received OTP against its app+country for the Traffic screen.
@@ -2279,27 +2301,16 @@ def log_traffic(app_name, country):
         logger.warning(f"log_traffic failed: {e}")
 
 def _prune_stale_traffic(lock):
-    """Drop counters that stopped updating more than 24h ago.
-
-    traffic_log has no timestamp column in the current schema, so this DELETE
-    used to raise OperationalError on every single incoming OTP and spam the
-    log. Skip the prune when the column is absent instead.
-    """
     try:
         with lock:
             conn = _get_conn()
-            try:
-                c = conn.cursor()
-                cols = {r[1] for r in c.execute("PRAGMA table_info(traffic_log)")}
-                if "timestamp" not in cols:
-                    return
-                c.execute(
-                    "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
-                    (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            c = conn.cursor()
+            c.execute(
+                "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
+                (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
+            )
+            conn.commit()
+            conn.close()
     except Exception as e:
         logger.warning(f"_prune_stale_traffic failed: {e}")
 
@@ -2311,10 +2322,14 @@ def get_traffic_rows(limit=25):
     try:
         c.execute("SELECT app_name, country, count FROM traffic_log ORDER BY count DESC LIMIT ?", (limit,))
         rows = c.fetchall()
+        # Share % must be of ALL logged traffic, not of the top-N slice we
+        # happen to be rendering, or the percentages are inflated.
+        c.execute("SELECT COALESCE(SUM(count), 0) FROM traffic_log")
+        total = c.fetchone()[0] or 0
     except Exception:
         rows = []
+        total = 0
     conn.close()
-    total = sum(r[2] or 0 for r in rows) or 0
     out = []
     for app, ctry, cnt in rows:
         cnt = cnt or 0
@@ -2451,12 +2466,9 @@ def get_all_methods_grouped():
 
 def get_referral_count(user_id):
     conn = sqlite3.connect(DB_PATH)
-    try:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
-        return c.fetchone()[0] or 0
-    finally:
-        conn.close()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (user_id,))
+    return c.fetchone()[0] or 0
 
 def get_top_referrers(limit=10):
     conn = sqlite3.connect(DB_PATH)
@@ -2534,6 +2546,11 @@ def get_ngn_amount(usd):
     except Exception:
         return 0.0
 
+# Reject wizard state is keyed by USER, not chat: any other callback that
+# cleared the chat-keyed user_states mid-wizard used to strand the reject.
+_PENDING_REJECT = {}  # user_id -> req_id
+
+
 def _wd_first(details, keys):
     """First non-empty value among *keys* (withdrawal details are stored under
     several alias names depending on the method that collected them)."""
@@ -2557,26 +2574,29 @@ def format_withdrawal_notification(user_id, amount, method, details, req_id):
     # the admin always SEES the account number instead of a blank/N/A.
     phone = html_mod.escape(_wd_first(details, (
         "phone", "account_number", "others_account", "withdraw_phone",
-        "number", "account")))
-    upi = html_mod.escape(_wd_first(details, ("upi_id", "withdraw_upi")))
+        "number", "account", "acct", "acct_no", "account_no")))
+    upi = html_mod.escape(_wd_first(details, ("upi_id", "withdraw_upi", "upi")))
     address = html_mod.escape(_wd_first(details, (
-        "address", "withdraw_address", "wallet", "crypto_address")))
+        "address", "withdraw_address", "wallet", "crypto_address",
+        "usdt_address", "bep20")))
     full_name = html_mod.escape(_wd_first(details, (
         "full_name", "account_holder", "holder", "withdraw_name",
-        "others_holder")))
-    bank = html_mod.escape(_wd_first(details, ("bank_name", "others_bank", "bank")))
+        "others_holder", "name", "beneficiary")))
+    bank = html_mod.escape(_wd_first(details, (
+        "bank_name", "others_bank", "bank", "ifsc_bank")))
     currency = html_mod.escape(_wd_first(details, ("currency", "others_currency")))
-    consumed = {"phone", "account_number", "others_account", "withdraw_phone",
-                "number", "account", "upi_id", "withdraw_upi", "address",
-                "withdraw_address", "wallet", "crypto_address", "full_name",
-                "account_holder", "holder", "withdraw_name", "others_holder",
-                "bank_name", "others_bank", "bank", "currency", "others_currency",
-                "extras"}
+    # A key is only "already shown" when its VALUE made it onto the screen.
+    # Key-name exclusion dropped the loser of an alias match - {usdt_address:
+    # TXyz, bep20: 0xdead} surfaced only TXyz and swallowed 0xdead whole.
+    _surfaced = {phone, upi, address, full_name, bank}
+    _structural = {"extras", "currency", "others_currency"}
     extras = details.get("extras", {}) if isinstance(details.get("extras", {}), dict) else {}
-    # Any detail key we did not already surface explicitly still gets shown so
-    # no account field is silently dropped from the admin's view.
+    # Any detail field we did not surface explicitly still gets shown, so no
+    # account field is silently dropped from the admin's view.
     leftover = {k: v for k, v in details.items()
-                if k not in consumed and v not in (None, "") and not isinstance(v, dict)}
+                if k not in _structural and v not in (None, "")
+                and not isinstance(v, dict)
+                and html_mod.escape(str(v)) not in _surfaced}
     if leftover:
         extras = {**leftover, **extras}
     extras_str = ""
@@ -2609,6 +2629,13 @@ def format_withdrawal_notification(user_id, amount, method, details, req_id):
         msg += f"\U0001F4DD <b>Address:</b> <code>{address}</code>\n"
     if extras_str:
         msg += extras_str + "\n"
+    # Last resort: nothing recognised, so dump whatever keys we do have. An
+    # admin must never receive a withdrawal with no account number on it.
+    if not (phone or upi or address or full_name or bank):
+        for k, v in (details or {}).items():
+            if v not in (None, "", {}) and not isinstance(v, dict):
+                msg += (f"\n<b>{html_mod.escape(str(k).replace('_', ' ').title())}:</b> "
+                        f"<code>{html_mod.escape(str(v))}</code>")
     msg += f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\U0001F194 <b>Request:</b> <code>{req_id}</code>"
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -2632,7 +2659,9 @@ def notify_admin_withdrawal(user_id, amount, method, details, req_id):
             logger.error(f"Withdrawal notify failed for admin {admin}: {e}")
 
 def create_withdrawal_request(user_id, amount, method, details):
-    details = details or {}
+    with _db_lock:
+        conn = _get_conn()
+        c = conn.cursor()
     req_id = str(uuid.uuid4())[:8]
     status = "pending"
     timestamp = datetime.now().isoformat()
@@ -2644,19 +2673,12 @@ def create_withdrawal_request(user_id, amount, method, details):
         if address:
             extras["address"] = address
         address = json.dumps(extras, ensure_ascii=False)
-    # The INSERT used to run after the lock had already been released, which
-    # made the lock pointless for the one write that must not interleave.
-    with _db_lock:
-        conn = _get_conn()
-        try:
-            c = conn.cursor()
-            c.execute("""INSERT INTO withdrawal_requests
-                (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
-            conn.commit()
-        finally:
-            conn.close()
+    c.execute("""INSERT INTO withdrawal_requests
+        (id, user_id, amount, status, payment_method, phone, full_name, address, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (req_id, user_id, amount, status, method, phone, full_name, address, timestamp))
+    conn.commit()
+    conn.close()
     log_user_activity(user_id, "withdrawal_requested", f"{method} ${amount:.2f}")
     return req_id
 
@@ -2669,26 +2691,36 @@ def get_pending_withdrawals():
     return rows
 
 def approve_withdrawal(req_id, admin_id, reason=""):
+    # The whole read-modify-write runs inside the lock: taking the lock only
+    # around connect() left the balance check and both UPDATEs unprotected.
     with _db_lock:
         conn = _get_conn()
         c = conn.cursor()
-    c.execute("SELECT user_id, amount FROM withdrawal_requests WHERE id=? AND status='pending'", (req_id,))
-    row = c.fetchone()
-    if not row:
-        conn.close()
-        return False, "Not found"
-    user_id, amount = row
-    user = get_user(user_id)
-    balance = user[10] if user and len(user) > 10 else 0.0
-    if balance < amount:
-        conn.close()
-        return False, "Insufficient balance"
-    new_balance = balance - amount
-    c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
-    c.execute("UPDATE withdrawal_requests SET status='approved', admin_id=?, admin_reason=?, processed_at=CURRENT_TIMESTAMP WHERE id=?",
-              (admin_id, reason, req_id))
-    conn.commit()
-    conn.close()
+        try:
+            c.execute("SELECT user_id, amount FROM withdrawal_requests WHERE id=? AND status='pending'", (req_id,))
+            row = c.fetchone()
+            if not row:
+                conn.close()
+                return False, "Not found"
+            user_id, amount = row
+            user = get_user(user_id)
+            balance = user[10] if user and len(user) > 10 else 0.0
+            if balance < amount:
+                conn.close()
+                return False, "Insufficient balance"
+            new_balance = balance - amount
+            c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
+            c.execute("UPDATE withdrawal_requests SET status='approved', admin_id=?, admin_reason=?, processed_at=CURRENT_TIMESTAMP WHERE id=?",
+                      (admin_id, reason, req_id))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.error(f"approve_withdrawal failed: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False, "Error"
     log_user_activity(user_id, "withdrawal_approved", f"Amount: ${amount:.2f}")
     return True, new_balance
 
@@ -2696,18 +2728,109 @@ def reject_withdrawal(req_id, admin_id, reason):
     with _db_lock:
         conn = _get_conn()
         c = conn.cursor()
-    c.execute("UPDATE withdrawal_requests SET status='rejected', admin_id=?, admin_reason=?, processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
-              (admin_id, reason, req_id))
-    if c.rowcount == 0:
-        conn.close()
-        return False, "Not found"
-    c.execute("SELECT user_id, amount FROM withdrawal_requests WHERE id=?", (req_id,))
-    row = c.fetchone()
+        try:
+            c.execute("UPDATE withdrawal_requests SET status='rejected', admin_id=?, admin_reason=?, processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
+                      (admin_id, reason, req_id))
+            if c.rowcount == 0:
+                conn.close()
+                return False, "Not found"
+            c.execute("SELECT user_id, amount FROM withdrawal_requests WHERE id=?", (req_id,))
+            row = c.fetchone()
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.error(f"reject_withdrawal failed: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False, "Error"
     if row:
         log_user_activity(row[0], "withdrawal_rejected", f"Reason: {reason}")
-    conn.commit()
-    conn.close()
     return True, "Rejected"
+
+def get_total_payouts():
+    """Total money paid out: sum of every approved withdrawal."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT COALESCE(SUM(amount), 0) FROM withdrawal_requests WHERE status='approved'")
+        total = c.fetchone()[0] or 0.0
+    except Exception:
+        total = 0.0
+    conn.close()
+    try:
+        return float(total)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def get_pending_withdrawals_count():
+    """How many withdrawal requests are still waiting on an admin."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT COUNT(*) FROM withdrawal_requests WHERE status='pending'")
+        n = c.fetchone()[0] or 0
+    except Exception:
+        n = 0
+    conn.close()
+    return int(n)
+
+
+def get_panel_health(panel_name):
+    """OTP health for one panel from otp_logs (no new tables).
+
+    Returns {'total', 'today', 'last_ts'}; an unknown panel reads as zeroed
+    rather than raising, so the panel screens never break on a fresh DB.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        c.execute("""
+            SELECT COUNT(*),
+                   SUM(CASE WHEN timestamp LIKE ? THEN 1 ELSE 0 END),
+                   MAX(timestamp)
+            FROM otp_logs
+            WHERE COALESCE(NULLIF(panel, ''), 'IVASMS Live') = ?
+        """, (today + '%', panel_name))
+        row = c.fetchone()
+    except Exception:
+        row = None
+    conn.close()
+    if not row:
+        return {'total': 0, 'today': 0, 'last_ts': None}
+    return {'total': row[0] or 0, 'today': row[1] or 0, 'last_ts': row[2]}
+
+
+def _panel_test_card(chat_id, panel_name, login_type, username, cfg=None):
+    """Detailed CONNECTED card shown after a successful panel test (Fix 6)."""
+    ph = get_panel_health(panel_name)
+    sess = ""
+    try:
+        sess = (cfg or {}).get("sesskey") or (cfg or {}).get("session_cookie") or ""
+    except Exception:
+        sess = ""
+    if not sess:
+        sess = str(username or "")
+    sess_disp = (sess[:8] + "...") if len(sess) > 8 else (sess or "session cookie")
+    text = (f"{pe('checkmark', '\u2705')} <b>{html_mod.escape(str(panel_name))}</b> \u2014 CONNECTED\n"
+            + "\u2501" * 19 + "\n"
+            f"\u2022 Type: <b>{html_mod.escape(str(login_type or 'api').upper())}</b>\n"
+            f"\u2022 Login: <b>OK</b>\n"
+            f"\u2022 Sesskey: <code>{html_mod.escape(sess_disp)}</code>\n"
+            f"\u2022 Last OTP: <code>{html_mod.escape(str(ph.get('last_ts') or 'never'))}</code>\n"
+            f"\u2022 Total OTPs from panel: <b>{ph.get('total', 0)}</b>\n"
+            f"\u2022 Today: <b>{ph.get('today', 0)}</b>\n"
+            + "\u2501" * 19)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Back", callback_data="nav_back", style="primary", icon="back"))
+    try:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    except Exception as e:
+        logger.warning(f"panel test card failed: {e}")
+
 
 def get_dashboard_stats():
     conn = sqlite3.connect(DB_PATH)
@@ -3238,7 +3361,7 @@ def te_domain_keyboard(username):
                             style="primary", icon="mail"))
     markup.add(ibtn("✈ 🏰 Any (fastest)", callback_data=f"temail_domain|{username}|_any",
                     style="success", icon="plus"))
-    markup.add(ibtn("❌ Cancel", callback_data="temail_cancel", style="danger", icon="cross"))
+    markup.add(ibtn("Cancel", callback_data="temail_cancel", style="danger", icon="cross"))
     return markup
 
 def te_list_messages(email):
@@ -3596,7 +3719,7 @@ def live_support_send(message):
     """Forward user's support message to admin(s)."""
     user_id = message.from_user.id
     chat_id = message.chat.id
-    text = _msg_text(message) if message.text else ""
+    text = message.text.strip() if message.text else ""
     clear_state(message)
     logger.info(f"Live support: User {user_id} sending: {text[:50]}")
     if not text:
@@ -3676,7 +3799,7 @@ def admin_msg_user_send(message):
     clear_state(message)
     caption = ""
     if message.text:
-        caption = _msg_text(message)
+        caption = message.text.strip()
     elif message.caption:
         caption = message.caption
     if not caption and not any([message.photo, message.video, message.voice, message.audio, message.document, message.sticker, message.animation]):
@@ -3747,7 +3870,7 @@ def user_reply_admin_start(call):
 @bot.message_handler(func=lambda msg: get_state(msg) == "user_reply_admin_msg" and msg.text and not msg.text.startswith("/"))
 def user_reply_admin_send(message):
     """Send the user's reply to all admins."""
-    text = _msg_text(message)
+    text = message.text.strip()
     clear_state(message)
     if not text:
         bot.reply_to(message, "\u274c Message cannot be empty.", parse_mode="HTML")
@@ -3801,7 +3924,7 @@ def admin_support_reply_send(message):
     try:
         state = get_state(message)
         target_user = state.get("support_reply_to") if state else None
-        text = _msg_text(message) if message.text else ""
+        text = message.text.strip() if message.text else ""
         clear_state(message)
         logger.info(f"Admin reply: Sending to user {target_user}, text: {text[:50]}")
         if not text or not target_user:
@@ -3835,20 +3958,6 @@ _TG_EMOJI_RE = re.compile(r'<tg-emoji emoji-id="\d+">([^<]*)</tg-emoji>')
 def _strip_premium_text(text):
     return _TG_EMOJI_RE.sub(r'\1', text) if isinstance(text, str) else text
 
-# Last-resort plain-text fallback. A first name containing "&" or "<" (very
-# common: "Tunde & Co", "‹Ali›") makes Telegram reject the whole HTML message
-# with "can't parse entities". Retrying the same markup a second time cannot
-# help, so the final attempt drops every tag and unescapes the entities.
-_HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
-
-def _strip_all_html(text):
-    if not isinstance(text, str):
-        return text
-    return html_mod.unescape(_HTML_TAG_RE.sub("", _strip_premium_text(text)))
-
-def _is_not_modified(err):
-    return "message is not modified" in str(err).lower()
-
 def _strip_markup_icons(markup):
     try:
         for row in getattr(markup, "keyboard", []):
@@ -3870,19 +3979,13 @@ def _safe_send_message(chat_id, text, *args, **kwargs):
     try:
         return _orig_send_message(chat_id, _premiumize_arg(text, kwargs), *args, **kwargs)
     except Exception as e:
-        if _is_not_modified(e):
-            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on send_message: {e}")
         cleaned = copy.copy(kwargs)
         if cleaned.get("reply_markup") is not None:
             cleaned["reply_markup"] = _strip_markup_icons(cleaned["reply_markup"])
-        try:
-            return _orig_send_message(chat_id, _strip_premium_text(text), *args, **cleaned)
-        except Exception:
-            cleaned.pop("parse_mode", None)
-            return _orig_send_message(chat_id, _strip_all_html(text), *args, **cleaned)
+        return _orig_send_message(chat_id, _strip_premium_text(text), *args, **cleaned)
 bot.send_message = _safe_send_message
 
 _orig_edit_message_text = bot.edit_message_text
@@ -3890,22 +3993,13 @@ def _safe_edit_message_text(text, chat_id=None, message_id=None, *args, **kwargs
     try:
         return _orig_edit_message_text(_premiumize_arg(text, kwargs), chat_id=chat_id, message_id=message_id, *args, **kwargs)
     except Exception as e:
-        # Pressing the same button twice is normal; Telegram answers 400
-        # "message is not modified". That is not an error worth showing the
-        # user an alert for.
-        if _is_not_modified(e):
-            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on edit_message_text: {e}")
         cleaned = copy.copy(kwargs)
         if cleaned.get("reply_markup") is not None:
             cleaned["reply_markup"] = _strip_markup_icons(cleaned["reply_markup"])
-        try:
-            return _orig_edit_message_text(_strip_premium_text(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
-        except Exception:
-            cleaned.pop("parse_mode", None)
-            return _orig_edit_message_text(_strip_all_html(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
+        return _orig_edit_message_text(_strip_premium_text(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
 bot.edit_message_text = _safe_edit_message_text
 
 # reply_to is used all over the bot but was previously unguarded, so plain
@@ -3916,16 +4010,10 @@ def _safe_reply_to(message, text=None, *args, **kwargs):
     try:
         return _orig_reply_to(message, _premiumize_arg(text, kwargs), *args, **kwargs)
     except Exception as e:
-        if _is_not_modified(e):
-            return None
         if not _premium_rejected(e):
             raise
         logger.warning(f"Telegram rejected premium emoji on reply_to: {e}")
-        try:
-            return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
-        except Exception:
-            kwargs.pop("parse_mode", None)
-            return _orig_reply_to(message, _strip_all_html(text), *args, **kwargs)
+        return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
 bot.reply_to = _safe_reply_to
 
 # Media senders: captions are passed as a keyword in this codebase, so upgrade
@@ -3983,33 +4071,9 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None):
             logger.warning(f"Failed to send stock update to {uid}: {e}")
 
 # =========================== FORCE SUB CHECK ===========================
-_FORCE_SUB_CACHE = {}
-_FORCE_SUB_TTL_OK = 60
-_FORCE_SUB_TTL_FAIL = 10
-
-def force_sub_check(user_id, force=False):
-    """True when *user_id* may use the bot.
-
-    Now that the reply-keyboard filters call this too, every text message
-    would otherwise fire one get_chat_member call per menu entry and hit
-    Telegram's rate limits. Memoise the answer for a short while; pass
-    force=True right after the user presses "Verified".
-    """
+def force_sub_check(user_id):
     if get_setting('force_sub_enabled') != '1':
         return True
-    now = time.time()
-    if not force:
-        hit = _FORCE_SUB_CACHE.get(user_id)
-        if hit and hit[1] > now:
-            return hit[0]
-    ok = _force_sub_check_uncached(user_id)
-    _FORCE_SUB_CACHE[user_id] = (
-        ok, now + (_FORCE_SUB_TTL_OK if ok else _FORCE_SUB_TTL_FAIL))
-    if len(_FORCE_SUB_CACHE) > 5000:
-        _FORCE_SUB_CACHE.clear()
-    return ok
-
-def _force_sub_check_uncached(user_id):
     channels = get_force_sub_channels(enabled_only=True)
     if not channels:
         return True
@@ -4719,7 +4783,7 @@ class ChoiceSMSForwarder:
                 logger.info(f"Choice SMS: Login OK (redirected to {resp.url[:60]})")
                 return True
             if len(self.session.cookies) > 0:
-                logger.info("Choice SMS: Login OK (got cookies)")
+                logger.info(f"Choice SMS: Login OK (got cookies)")
                 return True
             logger.warning(f"Choice SMS: Login FAILED - final URL: {resp.url[:80]}")
             return False
@@ -6645,8 +6709,8 @@ class SMSPanelForwarder:
         lt = self.login_type  # 'client' or 'agent'
         api_paths = [
             f"/{lt}/res/data_smscdr.php",  # Primary path using login_type
-            "/client/res/data_smscdr.php",  # Fallback
-            "/agent/res/data_smscdr.php",   # Fallback
+            f"/client/res/data_smscdr.php",  # Fallback
+            f"/agent/res/data_smscdr.php",   # Fallback
             "/res/data_smscdr.php",           # Base path
         ]
         # Deduplicate while preserving order
@@ -7137,20 +7201,17 @@ def send_welcome(message):
         if get_setting('maintenance') == '1' and not is_admin(user_id):
             bot.send_message(chat_id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             return
+        if message.text and 'ref_' in message.text:
+            try:
+                ref = int(message.text.split('ref_')[1].split()[0])
+                if ref != user_id:
+                    process_referral(ref, user_id)
+                    bot.send_message(chat_id, f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.", parse_mode="HTML")
+            except:
+                pass
         log_user_activity(user_id, "start", "Started bot")
         add_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
         save_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
-        # Deep link is ref_<user_id>. Register the user first, then record the
-        # referral, so the referred row always exists when the reward is due.
-        if message.text and 'ref_' in message.text:
-            _ref_m = re.search(r'ref_(\d+)', message.text)
-            if _ref_m:
-                ref = int(_ref_m.group(1))
-                if ref != user_id and process_referral(ref, user_id):
-                    try:
-                        bot.send_message(chat_id, f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.", parse_mode="HTML")
-                    except Exception:
-                        pass
         if not force_sub_check(user_id):
             show_force_join(chat_id)
             return
@@ -7181,7 +7242,7 @@ def add_user(user_id, username="", first_name=""):
         for admin in get_all_admins():
             try:
                 newu_msg = (pe('new_badge', '\U0001F195') + " <b>NEW USER JOINED</b>\n"
-                    "\U0001F464 <b>Name:</b> " + html_mod.escape(disp) + "\n"
+                    "\U0001F464 <b>Name:</b> " + disp + "\n"
                     "\U0001F194 <b>ID:</b> <code>" + str(user_id) + "</code>")
                 bot.send_message(admin, newu_msg, parse_mode="HTML")
             except:
@@ -7204,7 +7265,7 @@ def show_main_menu(chat_id, user_id, first_name):
         f"┌─────────────────────┐\n"
         f"│  {pe('star')} <b>MATRIXX PREMIUM</b>  │\n"
         f"└─────────────────────┘\n\n"
-        f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{html_mod.escape(str(first_name or 'User'))}</a>!\n\n"
+        f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{first_name}</a>!\n\n"
         f"{pe('phone')} <b>GET NUMBER</b> — OTP SERVICE\n"
         f"{pe('mail')} <b>TEMP EMAIL</b> — DISPOSABLE INBOX\n"
         f"{pe('stats')} <b>TRAFFIC</b> — LIVE NETWORK\n"
@@ -7215,7 +7276,7 @@ def show_main_menu(chat_id, user_id, first_name):
         f"{pe('people')} <b>REFERRALS</b> — VIEW YOUR REFERRALS\n"
         f"{pe('card')} <b>WITHDRAW</b> — REQUEST WITHDRAWAL\n"
         f"━━━━━━━━━━━━━━━\n"
-        f" {pe('record')} <b>POWERED BY {html_mod.escape(str(watermark))}</b> {pe('record')}"
+        f" {pe('record')} <b>POWERED BY {watermark}</b> {pe('record')}"
     )
     markup = get_main_menu(user_id)
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
@@ -7233,11 +7294,6 @@ def menu_match(label):
                 bot.send_message(m.chat.id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             except:
                 pass
-            return False
-        # /start enforces the join check but the reply-keyboard buttons did
-        # not, so anyone who skipped the channel could still use every screen.
-        if not is_admin(m.from_user.id) and not force_sub_check(m.from_user.id):
-            show_force_join(m.chat.id)
             return False
         return True
     return _match
@@ -7264,7 +7320,7 @@ def show_force_join(chat_id):
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
 def check_sub(call):
-    if force_sub_check(call.from_user.id, force=True):
+    if force_sub_check(call.from_user.id):
         bot.answer_callback_query(call.id, "✅ Verified!", show_alert=True)
         bot.delete_message(call.message.chat.id, call.message.message_id)
         show_main_menu(call.message.chat.id, call.from_user.id, call.from_user.first_name)
@@ -7292,7 +7348,7 @@ def temp_email_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("awaiting") == "temail_username" and msg.text)
 def temp_email_username_handler(message):
-    username = _msg_text(message).lower()
+    username = message.text.strip().lower()
     chat_id = message.chat.id
     user_id = message.from_user.id
     user_states.pop(chat_id, None)
@@ -7389,17 +7445,18 @@ def show_traffic(chat_id):
         try:
             r = get_traffic_rate(app, country)
             if r is not None:
-                rate_disp = " \u2022 " + str(r) + "%"
+                rate_disp = " | Rate: <b>" + str(r) + "%</b>"
         except Exception:
             pass
         text += (app_emoji + " <b>" + html_mod.escape(str(app)) + "</b> \u2014 "
                  + country_flag(country) + " " + html_mod.escape(str(country)) + "\n"
                  + "    " + pe('phone', '\U0001F4F1') + " OTPs: <b>" + str(count) + "</b>"
-                 + rate_disp + " \u2022 Match: <b>" + format(pct, '.1f') + "%</b>"
-                 + " \u2022 " + grade_emoji(grade) + " <b>" + grade + "</b>\n")
+                 + " | Share: <b>" + format(pct, '.1f') + "%</b>"
+                 + rate_disp
+                 + " | " + grade_emoji(grade) + grade + "\n")
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Refresh", callback_data="refresh_traffic", style="success", icon="refresh"))
-    markup.add(ibtn("Close", callback_data="close_menu", style="danger", icon="cross"))
+    markup.add(ibtn("Close", callback_data="nav_back", style="danger", icon="back"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 def show_2fa_menu(chat_id):
@@ -7429,11 +7486,20 @@ def show_leaderboard(chat_id):
     if not rows:
         text += "No data yet."
     else:
-        medals = ['1️⃣', '2️⃣', '3️⃣']
+        try:
+            primary_admin = get_all_admins()[0]
+        except Exception:
+            primary_admin = ADMIN_ID
+        medals = ['1⃣', '2⃣', '3⃣']
         for i, (uid, name, cnt) in enumerate(rows, 1):
             # Every rank is numbered: keycap medals for the podium (they show
             # 1/2/3), plain "4." style for the rest.
             rank = medals[i-1] if i <= 3 else f"{i}."
+            if uid == primary_admin:
+                # Unmatched OTPs are credited here; show that plainly instead
+                # of linking the admin as if they were a competing user.
+                text += f"{rank} Admin (Unmatched OTPs) — {cnt} OTPs\n"
+                continue
             safe_name = html_mod.escape(str(name or uid))
             text += f"{rank} <a href='tg://user?id={uid}'>{safe_name}</a> — {cnt} OTPs\n"
     markup = types.InlineKeyboardMarkup()
@@ -7448,7 +7514,6 @@ def show_stock_info(chat_id):
     combos = c.fetchall()
     conn.close()
     total = 0
-    capped = False
     text = f"{pe('chart_up', '📈')} <b>STOCK INFO</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
     for cc, ci, nums_json, app_name in combos:
         try:
@@ -7461,14 +7526,7 @@ def show_stock_info(chat_id):
         name = COUNTRY_CODES.get(cc, (cc, "UN"))[0]
         app_disp = html_mod.escape(app_name or "Unknown")
         app_e = app_emoji_html(app_name or "")
-        line = f"{app_e} {app_disp} — {flag_html} {name}: {len(nums)} numbers\n"
-        # Telegram refuses anything over 4096 chars; cap the listing so a big
-        # stock never makes the whole screen fail to render.
-        if len(text) + len(line) <= 3500:
-            text += line
-        elif not capped:
-            text += "… (more entries not shown)\n"
-            capped = True
+        text += f"{app_e} {app_disp} — {flag_html} {name}: {len(nums)} numbers\n"
     text += f"\n{pe('stats', '📊')} <b>Total:</b> {total} numbers"
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Refresh", callback_data="refresh_stock", style="success", icon="refresh"))
@@ -7534,16 +7592,6 @@ def start_withdrawal(chat_id):
 
 # ---- Callbacks ----
 user_states = {}
-
-def _msg_text(message):
-    """message.text with a safe default.
-
-    Step handlers are reached through register_next_step_handler, so a photo,
-    sticker or voice note lands in them with text=None. Returning "" keeps the
-    conversation alive instead of raising AttributeError and dropping the flow
-    without a word to the user.
-    """
-    return (getattr(message, "text", None) or "").strip()
 
 def set_state(key, value):
     user_states[key] = value
@@ -7622,8 +7670,10 @@ def _nav_push(chat_id, data):
     """Remember a rendered screen so BACK can return to it."""
     if not data or data in ("nav_back", "close_menu"):
         return
-    if data.startswith("refresh_"):
-        return  # a refresh re-renders the same screen; don't grow the stack
+    if data.startswith("refresh_") or data.startswith("admin_list_users|"):
+        return  # refresh re-renders the same screen; paging would bloat the stack
+    if data.startswith("admin_all_panels_pg|"):
+        return  # pagination is the same screen, not a new one
     stack = _NAV_STACK.setdefault(chat_id, [])
     if stack and stack[-1] == data:
         return
@@ -7648,19 +7698,10 @@ class _NavCall:
 
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
-    user_id = call.from_user.id if call.from_user else None
-    data = call.data or ""
-    # Inline-mode results and very old callbacks arrive with message=None.
-    # Touching call.message there raised AttributeError outside the try block,
-    # so the spinner was never answered. Just clear it and bail out.
-    if call.message is None:
-        try:
-            bot.answer_callback_query(call.id)
-        except Exception:
-            pass
-        return
+    user_id = call.from_user.id
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
+    data = call.data
     try:
         _dispatch_callback(call, data, chat_id, msg_id, user_id)
     except Exception as e:
@@ -7697,6 +7738,10 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         # menu when there is no history left.
         prev = _nav_prev(chat_id)
         if prev:
+            # Drop half-finished input state before replaying, otherwise a
+            # wizard step swallows the click and the screen never changes.
+            user_states.pop(chat_id, None)
+            user_states.pop(user_id, None)
             try:
                 _dispatch_callback(_NavCall(call, prev), prev, chat_id, msg_id, user_id)
             except Exception as e:
@@ -7735,7 +7780,7 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         bot.answer_callback_query(call.id)
         set_state(chat_id, {"awaiting": "temail_username"})
         markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("❌ Cancel", callback_data="temail_cancel", style="danger", icon="cross"))
+        markup.add(ibtn("Cancel", callback_data="temail_cancel", style="danger", icon="cross"))
         bot.send_message(
             chat_id,
             "━" * 19 +
@@ -7770,7 +7815,7 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         te_store_creds(email, service, token, acct_id, password)
         save_user_temp_email(user_id, email)
         markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("📋 COPY ADDRESS", copy_text_str=email, style="success", icon="copy"))
+        markup.add(ibtn("COPY ADDRESS", copy_text_str=email, style="success", icon="copy"))
         markup.add(ibtn("Back", callback_data="nav_back", style="primary", icon="back"))
         _pe_mail = pe('mail', '\U0001F4E7')
         text = (
@@ -7797,7 +7842,7 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         te_store_creds(email, service, token, acct_id, password)
         save_user_temp_email(user_id, email)
         markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("📋 COPY ADDRESS", copy_text_str=email, style="success", icon="copy"))
+        markup.add(ibtn("COPY ADDRESS", copy_text_str=email, style="success", icon="copy"))
         markup.add(ibtn("Back", callback_data="nav_back", style="primary", icon="back"))
         _pe_mail = pe('mail', '\U0001F4E7')
         _new_email_text = (
@@ -7884,17 +7929,13 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         return
 
     if data.startswith("usr_cnt|"):
-        parts = data.split("|")
-        if len(parts) < 3:
-            return
-        fetch_number_logic(chat_id, parts[1], parts[2], msg_id)
+        _, app, country_key = data.split("|")
+        fetch_number_logic(chat_id, app, country_key, msg_id)
         return
 
     if data.startswith("toggle_cc|"):
         parts = data.split("|")
-        if len(parts) < 4:
-            return
-        _, app, country_key, number = parts[0], parts[1], parts[2], parts[3]
+        _, app, country_key, number = parts
         new_state = toggle_remove_cc(user_id)
         if new_state:
             bot.answer_callback_query(call.id, "CC ON — prefix removed from ALL numbers", show_alert=False)
@@ -7908,10 +7949,8 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         return
 
     if data.startswith("chg_local|"):
-        parts = data.split("|")
-        if len(parts) < 3:
-            return
-        fetch_number_logic(chat_id, parts[1], parts[2], msg_id)
+        _, app, country_key = data.split("|")
+        fetch_number_logic(chat_id, app, country_key, msg_id)
         return
 
     if is_admin(user_id):
@@ -7995,7 +8034,7 @@ def _show_number_display(chat_id, message_id, number, country_key, app_name, ext
         for n in extra_numbers:
             shown = _strip_cc(n, country_key) if remove_cc else f"+{n}"
             lines.append(f"\u2022 <code>{shown}</code>")
-        msg_text += "\n\n📋 <b>All Assigned Numbers:</b>\n" + "\n".join(lines)
+        msg_text += f"\n\n📋 <b>All Assigned Numbers:</b>\n" + "\n".join(lines)
 
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("View OTP", url="https://t.me/AnonmatrixxOtp", style="primary", icon="eye"))
@@ -8035,10 +8074,7 @@ def _check_rate_limit(user_id):
         if r:
             try:
                 last = datetime.fromisoformat(r[0])
-                # user_activity.timestamp is written by SQLite as UTC;
-                # comparing it against local time broke the cooldown on
-                # any server not running in UTC.
-                elapsed = (datetime.utcnow() - last).total_seconds()
+                elapsed = (datetime.now() - last).total_seconds()
                 if elapsed < cooldown_s:
                     return "\u23F3 Cooldown active: wait " + str(int(cooldown_s - elapsed)) + "s."
             except Exception:
@@ -8129,7 +8165,7 @@ def process_2fa_code(message):
     except ImportError:
         bot.send_message(message.chat.id, "❌ 2FA module not installed. Run: pip install pyotp", parse_mode="HTML")
         return
-    secret_key = re.sub(r'[^A-Z2-7=]', '', _msg_text(message).upper())
+    secret_key = re.sub(r'[^A-Z2-7=]', '', message.text.upper())
     if len(secret_key) < 8:
         bot.send_message(message.chat.id, "❌ Invalid key. Send again or /cancel.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_2fa_code)
@@ -8151,7 +8187,7 @@ def process_2fa_code(message):
 
 def process_opay_phone(message):
     st = user_states.get(message.chat.id, {})
-    phone = _msg_text(message)
+    phone = message.text.strip()
     if not re.match(r'^[789]\d{9}$', phone):
         bot.reply_to(message, "❌ Invalid phone. Must be 10 digits starting with 7,8,9.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_phone)
@@ -8162,7 +8198,7 @@ def process_opay_phone(message):
 
 def process_opay_name(message):
     st = user_states.get(message.chat.id, {})
-    name = _msg_text(message)
+    name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_name)
@@ -8175,24 +8211,9 @@ def process_opay_name(message):
 
 def check_withdrawal_amount(user_id, amount):
     user = get_user(user_id)
-    balance = (user[10] if user and len(user) > 10 else 0.0) or 0.0
-    # Requests already waiting for approval reserve part of the balance,
-    # otherwise the same money can be queued up several times over.
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("SELECT COALESCE(SUM(amount), 0) FROM withdrawal_requests "
-                  "WHERE user_id=? AND status='pending'", (user_id,))
-        pending = c.fetchone()[0] or 0.0
-        conn.close()
-    except Exception:
-        pending = 0.0
-    available = balance - pending
-    if amount > available:
-        if pending:
-            return (f"❌ Insufficient balance. You have ${balance:.2f}, "
-                    f"and ${pending:.2f} is already pending approval.")
-        return f"❌ Insufficient balance. You have ${balance:.2f}."
+    balance = user[10] if user and len(user) > 10 else 0.0
+    if amount > balance:
+        return f"❌ Insufficient balance. You have ${balance}."
     if amount < get_min_withdrawal():
         return f"❌ Minimum withdrawal is ${get_min_withdrawal():.2f}."
     if amount > get_max_withdrawal():
@@ -8202,7 +8223,7 @@ def check_withdrawal_amount(user_id, amount):
 def process_opay_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(_msg_text(message))
+        amount = float(message.text.strip())
         if amount <= 0:
             raise ValueError
     except:
@@ -8213,9 +8234,6 @@ def process_opay_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
-        # Keep the wizard alive: without re-registering the next step the
-        # conversation silently ended whenever min/max limits were hit.
-        bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "opay", {
@@ -8228,7 +8246,7 @@ def process_opay_amount(message):
 
 def process_usdt_address(message):
     st = user_states.get(message.chat.id, {})
-    address = _msg_text(message)
+    address = message.text.strip()
     if not re.match(r'^0x[a-fA-F0-9]{40}$', address):
         bot.reply_to(message, "❌ Invalid BEP20 address.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_address)
@@ -8240,7 +8258,7 @@ def process_usdt_address(message):
 def process_usdt_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(_msg_text(message))
+        amount = float(message.text.strip())
         if amount <= 0:
             raise ValueError
     except:
@@ -8251,9 +8269,6 @@ def process_usdt_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
-        # Keep the wizard alive: without re-registering the next step the
-        # conversation silently ended whenever min/max limits were hit.
-        bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_amount)
         return
     address = user_states.get(user_id, {}).get("withdraw_address", "")
     wd_details = {"address": address}
@@ -8264,7 +8279,7 @@ def process_usdt_amount(message):
 
 def process_upi_id(message):
     st = user_states.get(message.chat.id, {})
-    upi = _msg_text(message)
+    upi = message.text.strip()
     if '@' not in upi:
         bot.reply_to(message, "❌ Invalid UPI ID.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_id)
@@ -8275,7 +8290,7 @@ def process_upi_id(message):
 
 def process_upi_name(message):
     st = user_states.get(message.chat.id, {})
-    name = _msg_text(message)
+    name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_name)
@@ -8289,7 +8304,7 @@ def process_upi_name(message):
 def process_upi_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(_msg_text(message))
+        amount = float(message.text.strip())
         if amount <= 0:
             raise ValueError
     except:
@@ -8300,9 +8315,6 @@ def process_upi_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
-        # Keep the wizard alive: without re-registering the next step the
-        # conversation silently ended whenever min/max limits were hit.
-        bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "upi", {
@@ -8315,18 +8327,18 @@ def process_upi_amount(message):
 
 def process_others_country(message):
     st = user_states.get(message.chat.id, {})
-    raw = _msg_text(message)
+    raw = message.text.strip()
     currency = raw.upper() if re.match(r'^[A-Z]{3}$', raw) else None
     if not currency:
         country_map = {"india": "INR", "united states": "USD", "united kingdom": "GBP", "nigeria": "NGN", "europe": "EUR"}
         currency = country_map.get(raw.lower(), "USD")
     set_state(message.chat.id, {"others_currency": currency})
-    bot.reply_to(message, f"🌍 Currency: {currency}\n\n📝 Send the account holder's full name:", parse_mode="HTML")
+    bot.reply_to(message, "🌍 Currency: {currency}\n\n📝 Send the account holder's full name:", parse_mode="HTML")
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
 
 def process_others_holder(message):
     st = user_states.get(message.chat.id, {})
-    name = _msg_text(message)
+    name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
@@ -8339,7 +8351,7 @@ def process_others_holder(message):
 
 def process_others_account(message):
     st = user_states.get(message.chat.id, {})
-    acc = _msg_text(message)
+    acc = message.text.strip()
     if len(acc) < 4:
         bot.reply_to(message, "❌ Account number too short.", parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_account)
@@ -8352,7 +8364,7 @@ def process_others_account(message):
 
 def process_others_bank(message):
     st = user_states.get(message.chat.id, {})
-    bank = "Not provided" if _msg_text(message).lower() == '/skip' else _msg_text(message)
+    bank = "Not provided" if message.text.lower() == '/skip' else message.text.strip()
     state = user_states.get(message.chat.id, {})
     state["others_bank"] = bank
     user_states[message.chat.id] = state
@@ -8362,7 +8374,7 @@ def process_others_bank(message):
 def process_others_amount(message):
     st = user_states.get(message.chat.id, {})
     try:
-        amount = float(_msg_text(message))
+        amount = float(message.text.strip())
         if amount <= 0:
             raise ValueError
     except:
@@ -8373,9 +8385,6 @@ def process_others_amount(message):
     error = check_withdrawal_amount(user_id, amount)
     if error:
         bot.reply_to(message, error, parse_mode="HTML")
-        # Keep the wizard alive: without re-registering the next step the
-        # conversation silently ended whenever min/max limits were hit.
-        bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_amount)
         return
     details = user_states.get(user_id, {})
     req_id = create_withdrawal_request(user_id, amount, "others", {
@@ -8627,33 +8636,47 @@ def handle_admin_callback(call, data, chat_id, msg_id):
     if data == "admin_dashboard":
         stats = get_dashboard_stats()
         rows, p_total = get_otp_panel_summary()
+        top_panel = stats.get('top_panel')
         top_line = ""
-        if stats.get('top_panel'):
-            top_line = (f"{pe('link', '🔗')} Top Panel: <b>{html_mod.escape(str(stats['top_panel']))}</b>\n")
-        panel_line = (f"{pe('link', '🔗')} Active Panels: <b>{stats.get('panel_count', 0)}</b>\n")
+        if top_panel:
+            top_n = rows[0][1] if rows else 0
+            top_line = (f"\u2022 Top Panel: <b>{html_mod.escape(str(top_panel))}</b> "
+                        f"\u2014 {top_n} OTPs\n")
         text = (f"{pe('stats', '📊')} <b>DASHBOARD</b>\n"
-                f"\u2501" * 19 + "\n"
-                f"{pe('people', '👥')} Active (24h): <b>{stats['active_users_24h']}</b>\n"
-                f"{pe('people', '👥')} Total Users: <b>{stats['total_users']}</b>\n"
-                f"{pe('phone', '📱')} OTPs Today: <b>{stats['otps_today']}</b>\n"
-                f"{pe('phone', '📱')} Total OTPs: <b>{stats['total_otps']}</b>\n"
-                f"{pe('warning_yellow', '⚠️')} Unmatched (admin): <b>{stats.get('unmatched_otps', 0)}</b>\n"
-                f"{panel_line}"
+                + "\u2501" * 19 + "\n"
+                f"{pe('people', '👥')} <b>USERS</b>\n"
+                f"\u2022 Active (24h): <b>{stats['active_users_24h']}</b>\n"
+                f"\u2022 Total Users: <b>{stats['total_users']}</b>\n"
+                f"\u2022 Banned: <b>{stats['banned_users']}</b>\n"
+                + "\u2501" * 19 + "\n"
+                f"{pe('phone', '📱')} <b>TRAFFIC</b>\n"
+                f"\u2022 Total OTPs: <b>{stats['total_otps']}</b>\n"
+                f"\u2022 Today: <b>{stats['otps_today']}</b>\n"
+                f"\u2022 Unmatched OTPs (no user matched): <b>{stats.get('unmatched_otps', 0)}</b>\n"
+                f"\u2022 Credited to: <b>Admin (Unmatched)</b>\n"
+                + "\u2501" * 19 + "\n"
+                f"{pe('link', '🔗')} <b>PANELS</b>\n"
+                f"\u2022 Active Panels: <b>{stats.get('panel_count', 0)}</b>\n"
                 f"{top_line}"
-                f"{pe('archive', '📦')} Combos: <b>{stats['total_combos']}</b>\n"
-                f"{pe('hourglass', '⏱️')} Uptime: {get_uptime()}\n"
-                f"\u2501" * 19)
+                + "\u2501" * 19 + "\n"
+                f"{pe('card', '💳')} <b>PAYOUTS</b>\n"
+                f"\u2022 Total Payouts: <b>${get_total_payouts():,.2f}</b>\n"
+                f"\u2022 Pending Withdrawals: <b>{get_pending_withdrawals_count()}</b>\n"
+                f"{pe('hourglass', '⏱️')} <b>Uptime:</b> {get_uptime()}\n"
+                + "\u2501" * 19)
         if rows:
             text += f"\n{pe('chart_up', '📈')} <b>PANEL BREAKDOWN</b>\n"
             for p, total, today, _f, _l in rows[:6]:
                 pct = (total / p_total * 100.0) if p_total else 0.0
+                grade = traffic_grade(pct)
                 text += (f"\u2022 {html_mod.escape(str(p))}: <b>{total}</b> "
-                         f"({format(pct, '.0f')}%) \u2022 today <b>{today or 0}</b>\n")
+                         f"({format(pct, '.0f')}%) \u2022 today <b>{today or 0}</b> "
+                         f"\u2022 {grade_emoji(grade)} {grade}\n")
         markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(ibtn("Refresh", callback_data="admin_dashboard", style="success", icon="refresh"))
         markup.add(ibtn("OTP Logs", callback_data="admin_otp_logs", style="success", icon="list"))
         markup.add(ibtn("Withdrawals", callback_data="admin_withdrawals", style="primary", icon="card"))
-        markup.add(ibtn("Refresh", callback_data="admin_dashboard", style="success", icon="refresh"))
-        markup.add(ibtn("Back", callback_data="admin_panel", style="danger", icon="back"))
+        markup.add(ibtn("Back", callback_data="nav_back", style="danger", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -8669,23 +8692,26 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             text += f"{pe('info_bw', 'ℹ')} Tap a panel for day-by-day detail.\n\n"
             for p, total, today, first_ts, last_ts in rows[:12]:
                 pct = (total / p_total * 100.0) if p_total else 0.0
+                grade = traffic_grade(pct)
                 text += (f"{pe('link', '🔗')} <b>{html_mod.escape(str(p))}</b>\n"
-                         f"    \u2022 Total: <b>{total}</b> ({format(pct, '.0f')}%)\n"
+                         f"    \u2022 Total OTPs: <b>{total}</b>  ({format(pct, '.0f')}% of all)\n"
                          f"    \u2022 Today: <b>{today or 0}</b>\n"
-                         f"    \u2022 Last: <code>{html_mod.escape(str(last_ts or 'n/a'))}</code>\n")
+                         f"    \u2022 First: <code>{html_mod.escape(str(first_ts or 'n/a'))}</code>\n"
+                         f"    \u2022 Last:  <code>{html_mod.escape(str(last_ts or 'n/a'))}</code>\n"
+                         f"    \u2022 Grade: {grade_emoji(grade)} {grade}\n")
         markup = types.InlineKeyboardMarkup(row_width=1)
         for p, total, _t, _f, _l in rows[:12]:
             markup.add(ibtn(f"{p} \u2014 {total}", callback_data="admin_otp_panel|" + str(p),
                             style="primary", icon="list"))
         markup.add(ibtn("Refresh", callback_data="admin_otp_logs", style="success", icon="refresh"))
-        markup.add(ibtn("Back", callback_data="admin_dashboard", style="danger", icon="back"))
+        markup.add(ibtn("Back", callback_data="nav_back", style="danger", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
     if data.startswith("admin_otp_panel|"):
         panel = data.split("|", 1)[1]
         days = get_panel_day_detail(panel)
-        recent = get_panel_recent_otps(panel, 10)
+        recent = get_panel_recent_otps(panel, 15)
         total = sum(d[1] or 0 for d in days)
         text = (f"{pe('link', '🔗')} <b>{html_mod.escape(panel)}</b>\n"
                 f"\u2501" * 19 + "\n"
@@ -8698,17 +8724,19 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             for day, cnt, first_ts, last_ts in days[:14]:
                 f_t = (str(first_ts or "").split(" ")[-1]) or "--:--"
                 l_t = (str(last_ts or "").split(" ")[-1]) or "--:--"
-                text += (f"\u2022 <code>{html_mod.escape(str(day))}</code>: <b>{cnt}</b> "
-                         f"\u2022 {f_t}\u2192{l_t}\n")
+                text += (f"{pe('calendar', '📅')} <code>{html_mod.escape(str(day))}</code> "
+                         f"\u2014 <b>{cnt}</b> OTPs\n"
+                         f"    \u2022 First OTP: <code>{html_mod.escape(f_t)}</code>\n"
+                         f"    \u2022 Last OTP:  <code>{html_mod.escape(l_t)}</code>\n")
         if recent:
-            text += f"\n{pe('info_bw', 'ℹ')} <b>RECENT</b>\n"
-            for ts, num, otp, svc, ctry in recent[:6]:
+            text += f"\n{pe('info_bw', 'ℹ')} <b>RECENT OTPs</b>\n"
+            for ts, num, otp, svc, ctry in recent[:15]:
                 t = (str(ts or "").split(" ")[-1]) or "--:--"
-                text += (f"\u2022 {t} \u2022 {html_mod.escape(str(svc or 'svc'))} "
-                         f"\u2022 {country_flag(ctry)} {html_mod.escape(str(num or ''))}\n")
+                text += (f"{pe('hourglass', '⏱️')} <code>{html_mod.escape(t)}</code> "
+                         f"| {html_mod.escape(str(svc or 'svc'))} "
+                         f"| {country_flag(ctry)} {html_mod.escape(str(num or ''))}\n")
         markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Back to Panels", callback_data="admin_otp_logs", style="primary", icon="back"))
-        markup.add(ibtn("Back to Dashboard", callback_data="admin_dashboard", style="danger", icon="back"))
+        markup.add(ibtn("Back", callback_data="nav_back", style="danger", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -8890,7 +8918,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             except Exception:
                 user_names[uid] = "User"
         text = pe("people", "👥") + f" <b>Users</b> ({total} total)\n"
-        text += "━━━━━━━━━━━━━━━━━━━━━\n"
+        text += f"━━━━━━━━━━━━━━━━━━━━━\n"
         if not users:
             text += "No users yet."
         else:
@@ -8938,7 +8966,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             is_banned = "Yes" if user[6] else "No"
             join_date = str(user[8] or "N/A")
             last_active = str(user[9] or "N/A")
-            balance = (user[10] if len(user) > 10 else 0.0) or 0.0
+            balance = user[10] if user[10] is not None else 0.0
             otp_count = get_otp_count_for_user(uid)
             # HTML-escape all user-provided text
             display_name = html_mod.escape(first_name if first_name else (f"@{username}" if username else str(uid)))
@@ -8947,7 +8975,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # Build user info text (stay under 4096 chars)
             text = (
                 f"{pe('profile', '👤')} <b>User Detail</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
+                f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"ID: <code>{uid}</code>\n"
                 f"Name: {display_name}\n"
                 f"Username: {username_display}\n"
@@ -8957,12 +8985,12 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                 f"OTPs: {otp_count} | Banned: {is_banned}\n"
                 f"Joined: {html_mod.escape(join_date)}\n"
                 f"Active: {html_mod.escape(last_active)}\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
+                f"━━━━━━━━━━━━━━━━━━━━━\n"
             )
             # Activity logs (max 8 to stay within char limit)
             activity = get_user_activity_logs(uid, limit=8)
             if activity:
-                text += "<b>Recent Activity:</b>\n"
+                text += f"<b>Recent Activity:</b>\n"
                 for action, details, ts in activity:
                     action_safe = html_mod.escape(str(action))
                     detail_short = ""
@@ -8983,7 +9011,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # OTP logs (max 5)
             otp_logs = get_user_otp_logs(uid, limit=5)
             if otp_logs:
-                text += "\n<b>Recent OTPs:</b>\n"
+                text += f"\n<b>Recent OTPs:</b>\n"
                 for ts, number, otp_code, service in otp_logs:
                     otp_line = f"  {html_mod.escape(str(ts))} - {html_mod.escape(str(service or 'Unknown'))} - <code>{html_mod.escape(str(otp_code))}</code>\n"
                     if len(text) + len(otp_line) + 100 > 3900:
@@ -9231,7 +9259,18 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 
     if data.startswith("admin_reject_wd|"):
         req_id = data.split("|")[1]
-        set_state(chat_id, {"reject_reason": req_id})
+        # Keyed by the admin who opened the prompt: handle_admin_callback has
+        # no user_id parameter, and admin_reject_reason_step pops by
+        # message.from_user.id. Same person, so the key must match.
+        _admin_uid = getattr(getattr(call, "from_user", None), "id", None)
+        if _admin_uid is None:
+            bot.answer_callback_query(call.id, "❌ Admin identity unavailable", show_alert=True)
+            return
+        _PENDING_REJECT[_admin_uid] = req_id
+        try:
+            bot.clear_step_handler_by_chat_id(chat_id)
+        except Exception:
+            pass
         bot.edit_message_text("📝 Enter reason for rejection (or /skip):", chat_id, msg_id, parse_mode="HTML")
         bot.register_next_step_handler_by_chat_id(chat_id, admin_reject_reason_step)
         return
@@ -9379,7 +9418,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 
         text = (
             f"{pe('archive', '📦')} <b>BACKUP &amp; RESTORE</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"{pe('database', '🗄️')} File: <code>{size_kb:,} KB</code>\n"
             f"{pe('list', '📊')} Tables: <b>{len(counts)}</b>\n"
             f"{pe('stats', '📈')} Total rows: <b>{total_rows:,}</b>\n\n"
@@ -9394,7 +9433,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn("Download Database", callback_data="admin_db_download", style="success", icon="download"))
         markup.add(ibtn("Upload / Restore Database", callback_data="admin_db_upload", style="danger", icon="upload"))
         markup.add(ibtn("Refresh", callback_data="admin_backup", style="primary", icon="refresh"))
-        markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
+        markup.add(ibtn("Back", callback_data="nav_back", style="primary", icon="back"))
         bot.answer_callback_query(call.id, "Backup & Restore")
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
@@ -9435,7 +9474,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         bot.answer_callback_query(call.id, "Send the .db file")
         bot.edit_message_text(
             f"{pe('archive', '📦')} <b>RESTORE DATABASE</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"{pe('warning', '⚠️')} This <b>overwrites all current data</b>.\n"
             f"A rollback copy is saved automatically first.\n\n"
             f"Send a <code>.db</code> / <code>.sqlite</code> file now.",
@@ -9460,7 +9499,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn("Add Traffic Rate (%)", callback_data="admin_add_traffic_rate", style="primary", icon="stats"))
         markup.add(ibtn(f"Real-time OTP [{rt_label}]", callback_data="admin_toggle_rt_otp", style=rt_style, icon="eye"))
         markup.add(ibtn("Maintenance", callback_data="admin_toggle_maintenance", style="danger", icon="wrench"))
-        markup.add(ibtn("📋 All Settings (edit any)", callback_data="admin_all_settings", style="primary", icon="wrench"))
+        markup.add(ibtn("All Settings (edit any)", callback_data="admin_all_settings", style="primary", icon="wrench"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
         bot.edit_message_text("⚙️ <b>Settings</b>", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
@@ -9674,6 +9713,9 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             bot.answer_callback_query(call.id, "Panel not found.", show_alert=True)
             return
         _, name, url, login_type, username, _, enabled, created = panel
+        _ph = get_panel_health(name)
+        _sess = str(username or "")
+        _sess_disp = (_sess[:8] + "...") if len(_sess) > 8 else (_sess or "session cookie")
         status_str = pe("checkmark", "✅") + " Enabled" if enabled else pe("cross", "❌") + " Disabled"
         text = (
             pe("link", "🔗") + " <b>SMS Panel</b>\n"
@@ -9683,6 +9725,11 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             + pe("profile", "👤") + " <b>Type:</b> " + login_type.upper() + "\n"
             + pe("key", "🔑") + " <b>User:</b> <code>" + username + "</code>\n"
             + pe("checkmark", "✅") + " <b>Status:</b> " + status_str + "\n"
+            + pe("profile", "👤") + " <b>Login:</b> OK\n"
+            + pe("key", "🔑") + " <b>Sesskey:</b> <code>" + html_mod.escape(_sess_disp) + "</code>\n"
+            + pe("phone", "📱") + " <b>Last OTP:</b> <code>" + html_mod.escape(str(_ph.get('last_ts') or 'never')) + "</code>\n"
+            + pe("phone", "📱") + " <b>Total OTPs from panel:</b> <b>" + str(_ph.get('total', 0)) + "</b>\n"
+            + pe("calendar", "📅") + " <b>Today:</b> <b>" + str(_ph.get('today', 0)) + "</b>\n"
             + pe("calendar", "📅") + " <b>Added:</b> " + str(created) + "\n"
             "━━━━━━━━━━━━━━━"
         )
@@ -9691,7 +9738,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(ibtn(toggle_label, callback_data="admin_toggle_panel|" + str(pid), style="success" if not enabled else "danger", icon="toggle"))
         markup.add(ibtn(pe("trash", "🗑") + " Delete", callback_data="admin_del_panel|" + str(pid), style="danger", icon="trash"))
         markup.add(ibtn(pe("refresh", "🔄") + " Test Connection", callback_data="admin_test_panel|" + str(pid), style="primary", icon="refresh"))
-        markup.add(ibtn(pe("back", "⬅") + " Back", callback_data="admin_sms_panels", style="primary", icon="back"))
+        markup.add(ibtn(pe("back", "⬅") + " Back", callback_data="nav_back", style="primary", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -9730,7 +9777,8 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                         _conn.close()
                     except Exception:
                         pass
-                    bot.answer_callback_query(call.id, "Connected! WebSocket handshake OK", show_alert=True)
+                    bot.answer_callback_query(call.id, "Connected!", show_alert=False)
+                    _panel_test_card(chat_id, name, login_type, username, cfg)
                 except TypeError:
                     bot.answer_callback_query(call.id, "Error: websocket-client not installed", show_alert=True)
                 except Exception as ws_err:
@@ -9746,7 +9794,8 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                 r = _req.get(api_url, headers=api_auth_headers(style, token),
                              params=_p, timeout=20)
                 if r.status_code in (200, 204):
-                    bot.answer_callback_query(call.id, f"Connected! {style} OK ({r.status_code})", show_alert=True)
+                    bot.answer_callback_query(call.id, "Connected!", show_alert=False)
+                    _panel_test_card(chat_id, name, login_type, username, cfg)
                 elif r.status_code in (401, 403):
                     bot.answer_callback_query(call.id, f"Auth failed ({r.status_code}) - check token", show_alert=True)
                 else:
@@ -9879,7 +9928,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             nav_row.append(ibtn(f"Next {pe('strelka_right', '➡️')}", callback_data=f"admin_all_panels_pg|{page+1}", style="primary", icon="strelka_right"))
         if nav_row:
             markup.row(*nav_row)
-        markup.add(ibtn(f"{pe('back', '⬅️')} Back to Admin", callback_data="admin_panel", style="danger", icon="back"))
+        markup.add(ibtn(f"{pe('back', '⬅️')} Back", callback_data="nav_back", style="danger", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -9900,7 +9949,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                     f"{pe('warning_yellow', '⚠️')} {panel_name} uses a custom API format.\n"
                     f"Please add it manually via <b>Add SMS Panel</b>.")
             markup = types.InlineKeyboardMarkup()
-            markup.add(ibtn(f"{pe('back', '⬅️')} Back", callback_data="admin_all_panels", style="primary", icon="back"))
+            markup.add(ibtn(f"{pe('back', '⬅️')} Back", callback_data="nav_back", style="primary", icon="back"))
             bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
             return
         if _panel_already_added(panel_name):
@@ -9918,7 +9967,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             markup.add(
                 ibtn(f"{pe('key', '🔑')} API (token)", callback_data=f"admin_panel_quick_type|{panel_name}|api", style="success", icon="key")
             )
-        markup.add(ibtn(f"{pe('back', '⬅️')} Back", callback_data="admin_all_panels", style="primary", icon="back"))
+        markup.add(ibtn(f"{pe('back', '⬅️')} Back", callback_data="nav_back", style="primary", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -10208,12 +10257,12 @@ def _finish_combo_save(update, cc, lines, app, price):
 def combo_price_handler(message):
     """FIXED: Admin sets price per OTP for the uploaded combo."""
     state = get_state(message)
-    if message.text and _msg_text(message) == "/cancel":
+    if message.text and message.text.strip() == "/cancel":
         clear_state(message)
         bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
         return
     try:
-        price = float(_msg_text(message).replace("$", ""))
+        price = float(message.text.strip().replace("$", ""))
         if price < 0:
             raise ValueError
     except ValueError:
@@ -10228,11 +10277,11 @@ def combo_price_handler(message):
 def combo_custom_app_handler(message):
     """FIXED: Custom app name typed by admin, saved with fire premium emoji."""
     state = get_state(message)
-    if message.text and _msg_text(message) == "/cancel":
+    if message.text and message.text.strip() == "/cancel":
         clear_state(message)
         bot.reply_to(message, f"{pe('cross', '❌')} Cancelled.", parse_mode="HTML")
         return
-    app = _msg_text(message)[:32]
+    app = message.text.strip()[:32]
     if not app:
         bot.reply_to(message, f"{pe('cross', '❌')} App name cannot be empty. Try again:", parse_mode="HTML")
         return
@@ -10249,13 +10298,10 @@ def combo_custom_app_handler(message):
                  parse_mode="HTML", reply_markup=markup)
 
 def admin_reject_reason_step(message):
-    st = user_states.get(message.chat.id, {})
-    if not isinstance(st, dict):
-        st = {}
-    # The pending request id was stashed by the admin_reject_wd callback.
-    req_id = st.get("reject_reason")
+    # User-keyed store: survives any other callback clearing the chat state.
+    req_id = _PENDING_REJECT.pop(message.from_user.id, None)
     if not req_id:
-        bot.send_message(message.chat.id, "❌ No pending rejection. Use /withdrawals to review requests.", parse_mode="HTML")
+        bot.send_message(message.chat.id, "No pending rejection.", parse_mode="HTML")
         return
     raw = (message.text or "").strip()
     reason = "Rejected by admin" if raw.lower() == '/skip' else (raw or "Rejected by admin")
@@ -10284,11 +10330,11 @@ def quick_panel_user_handler(message):
     if not is_admin(message.from_user.id):
         return
     st = user_states.get(message.chat.id, {})
-    if message.text and _msg_text(message) == "/cancel":
+    if message.text and message.text.strip() == "/cancel":
         clear_state(message)
         show_admin_panel(message.chat.id)
         return
-    username = _msg_text(message)
+    username = message.text.strip()
     if st.get("quick_panel_api") == "1":
         # API panels (Dream SMS): token = username, no password; validate live and save
         panel_name = st.get("quick_panel_name", "Unknown")
@@ -10380,11 +10426,11 @@ def quick_panel_pass_handler(message):
     if not is_admin(message.from_user.id):
         return
     st = user_states.get(message.chat.id, {})
-    if message.text and _msg_text(message) == "/cancel":
+    if message.text and message.text.strip() == "/cancel":
         clear_state(message)
         show_admin_panel(message.chat.id)
         return
-    password = _msg_text(message)
+    password = message.text.strip()
     panel_name = st.get("quick_panel_name", "Unknown")
     panel_url = st.get("quick_panel_url", "")
     panel_type = st.get("quick_panel_type", "agent")
@@ -10471,27 +10517,27 @@ def quick_panel_pass_handler(message):
 # ---- Choice SMS admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_panel_url" and is_admin(msg.from_user.id))
 def set_choice_panel_handler(message):
-    url = _msg_text(message).rstrip('/')
+    url = message.text.strip().rstrip('/')
     set_setting('choice_panel_url', url)
     bot.reply_to(message, f"✅ Panel URL set to: {url}", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_username" and is_admin(msg.from_user.id))
 def set_choice_user_handler(message):
-    set_setting('choice_username', _msg_text(message))
+    set_setting('choice_username', message.text.strip())
     bot.reply_to(message, "✅ Username set.", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "choice_password" and is_admin(msg.from_user.id))
 def set_choice_pass_handler(message):
-    set_setting('choice_password', _msg_text(message))
+    set_setting('choice_password', message.text.strip())
     bot.reply_to(message, "✅ Password set.", parse_mode="HTML")
     clear_state(message)
 
 # ---- Other admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_nums_country" and is_admin(msg.from_user.id))
 def add_nums_country_handler(message):
-    cc = _msg_text(message)
+    cc = message.text.strip()
     if cc not in COUNTRY_CODES:
         bot.reply_to(message, "❌ Invalid country code.", parse_mode="HTML")
         return
@@ -10502,7 +10548,7 @@ def add_nums_country_handler(message):
 def add_nums_numbers_handler(message):
     parts = get_state(message).split("|")
     cc = parts[1]
-    raw = _msg_text(message)
+    raw = message.text.strip()
     nums = []
     for n in re.split(r'[\n,]+', raw):
         n_clean = re.sub(r'\D', '', n.strip())
@@ -10523,7 +10569,7 @@ def add_nums_numbers_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_traffic_rate" and is_admin(msg.from_user.id))
 def add_traffic_rate_handler(message):
     """Format: app|country|rate%  e.g.  1xBet|NG|15  — rate applies to OTP payout."""
-    raw = _msg_text(message)
+    raw = message.text.strip()
     clear_state(message)
     parts = [p.strip() for p in raw.split("|")]
     if len(parts) != 3:
@@ -10567,7 +10613,7 @@ def get_traffic_rate(app_name, country):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_otp_group" and is_admin(msg.from_user.id))
 def add_otp_group_handler(message):
-    gid = _msg_text(message)
+    gid = message.text.strip()
     if not gid.startswith("-"):
         gid = "-" + gid.lstrip("-")
     groups = json.loads(get_setting('otp_groups') or '[]')
@@ -10582,7 +10628,7 @@ def add_otp_group_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "ban_user" and is_admin(msg.from_user.id))
 def ban_user_handler(message):
     try:
-        uid = int(_msg_text(message))
+        uid = int(message.text.strip())
         ban_user(uid)
         bot.reply_to(message, f"✅ User {uid} banned.", parse_mode="HTML")
     except:
@@ -10592,7 +10638,7 @@ def ban_user_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "unban_user" and is_admin(msg.from_user.id))
 def unban_user_handler(message):
     try:
-        uid = int(_msg_text(message))
+        uid = int(message.text.strip())
         unban_user(uid)
         bot.reply_to(message, f"✅ User {uid} unbanned.", parse_mode="HTML")
     except:
@@ -10604,7 +10650,7 @@ def admin_quick_add_bal_handler(message):
     """Quick add balance from user detail view."""
     try:
         uid = int(get_state(message).split("|")[1])
-        amt = float(_msg_text(message))
+        amt = float(message.text.strip())
         user = get_user(uid)
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
@@ -10628,13 +10674,13 @@ def admin_quick_deduct_handler(message):
     """Quick deduct balance from user detail view."""
     try:
         uid = int(get_state(message).split("|")[1])
-        amt = float(_msg_text(message))
+        amt = float(message.text.strip())
         user = get_user(uid)
         if not user:
             bot.reply_to(message, "❌ User not found.", parse_mode="HTML")
             clear_state(message)
             return
-        current = (user[10] if len(user) > 10 else 0.0) or 0.0
+        current = user[10] if user[10] is not None else 0.0
         if amt > current:
             bot.reply_to(message, f"❌ User has only ${current:.2f}.", parse_mode="HTML")
             clear_state(message)
@@ -10654,7 +10700,7 @@ def admin_quick_deduct_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_balance" and is_admin(msg.from_user.id))
 def add_balance_handler(message):
-    parts = _msg_text(message).split()
+    parts = message.text.strip().split()
     if len(parts) != 2:
         bot.reply_to(message, "❌ Use: user_id amount", parse_mode="HTML")
         return
@@ -10678,7 +10724,7 @@ def add_balance_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "deduct_balance" and is_admin(msg.from_user.id))
 def deduct_balance_handler(message):
-    parts = _msg_text(message).split()
+    parts = message.text.strip().split()
     if len(parts) != 2:
         bot.reply_to(message, "❌ Use: user_id amount", parse_mode="HTML")
         return
@@ -10732,7 +10778,7 @@ def set_any_setting_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_botlink" and is_admin(msg.from_user.id))
 def set_botlink_handler(message):
-    link = _msg_text(message)
+    link = message.text.strip()
     set_setting('bot_link', link)
     bot.reply_to(message, f"✅ Bot link set to: {link}", parse_mode="HTML")
     clear_state(message)
@@ -10741,7 +10787,7 @@ def set_botlink_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_cooldown" and is_admin(msg.from_user.id))
 def set_cooldown_handler(message):
     try:
-        val = int(_msg_text(message))
+        val = int(message.text.strip())
         set_setting('cooldown', str(val))
         bot.reply_to(message, f"✅ Cooldown set to {val}s.", parse_mode="HTML")
     except:
@@ -10751,7 +10797,7 @@ def set_cooldown_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_num_req" and is_admin(msg.from_user.id))
 def set_num_req_handler(message):
     try:
-        val = int(_msg_text(message))
+        val = int(message.text.strip())
         set_setting('num_per_request', str(val))
         bot.reply_to(message, f"✅ Num per request set to {val}.", parse_mode="HTML")
     except:
@@ -10762,7 +10808,7 @@ def set_num_req_handler(message):
 def set_otp_price_handler(message):
     """FIXED: Admin adjusts the global price per OTP."""
     try:
-        val = float(_msg_text(message).replace("$", ""))
+        val = float(message.text.strip().replace("$", ""))
         if val < 0:
             raise ValueError
         set_setting('otp_price', str(val))
@@ -10773,21 +10819,21 @@ def set_otp_price_handler(message):
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_support" and is_admin(msg.from_user.id))
 def set_support_handler(message):
-    link = _msg_text(message)
+    link = message.text.strip()
     set_setting('support_link', link)
-    bot.reply_to(message, "✅ Support link updated.", parse_mode="HTML")
+    bot.reply_to(message, f"✅ Support link updated.", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_watermark" and is_admin(msg.from_user.id))
 def set_watermark_handler(message):
-    text = _msg_text(message)
+    text = message.text.strip()
     set_setting('watermark', text)
     bot.reply_to(message, f"✅ Watermark set to: {text}", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_force_channel" and is_admin(msg.from_user.id))
 def add_force_channel_handler(message):
-    url = _msg_text(message)
+    url = message.text.strip()
     if not url.startswith("https://t.me/") and not url.startswith("@"):
         bot.reply_to(message, "❌ Invalid URL.", parse_mode="HTML")
         return
@@ -10819,7 +10865,7 @@ def broadcast_handler(message):
     if message.caption:
         caption = "\U0001F4E2 <b>" + html_mod.escape(message.caption) + "</b>"
     if message.text:
-        caption = "\U0001F4E2 <b>" + html_mod.escape(_msg_text(message)) + "</b>"
+        caption = "\U0001F4E2 <b>" + html_mod.escape(message.text.strip()) + "</b>"
 
     def _send_media(uid, send_fn, *args, **kwargs):
         """Send media; only pass caption/parse_mode when a caption exists."""
@@ -10888,6 +10934,14 @@ def _finish_add_panel(message, password=""):
     fmt = (state.get("format") or "captcha").lower()
     login_type = state.get("login_type") or "client"
     username = state.get("panel_username", "")
+    if not ALL_FORMATS_OK:
+        clear_state(message)
+        bot.reply_to(message, "❌ all_formats missing — panel builder unavailable.", parse_mode="HTML")
+        return
+    if fmt == "api" and not username:
+        clear_state(message)
+        bot.reply_to(message, "❌ API token missing — restart wizard", parse_mode="HTML")
+        return
     try:
         # all_formats.py builds the per-format config
         if fmt == "api":
@@ -10902,13 +10956,70 @@ def _finish_add_panel(message, password=""):
         else:
             _, format_cfg = build_login_panel_config(
                 name, url, username, password, no_captcha=(fmt == "nocaptcha"))
+        # 7.5 - prove the API credentials work before the panel is persisted.
+        if fmt == "api":
+            _style = format_cfg.get("api_style")
+            _tok = (format_cfg.get("api_token") or username or "").strip()
+            _aurl = (format_cfg.get("api_url") or url or "").strip()
+            _verr = None
+            if not _style or not _aurl:
+                _verr = "API style/URL could not be detected"
+            else:
+                try:
+                    import requests as _req
+                    _p = dict(api_request_params(_style, _tok))
+                    _p["limit"] = "1"
+                    _r = _req.get(_aurl, headers=api_auth_headers(_style, _tok),
+                                  params=_p, timeout=15)
+                    if _r.status_code in (401, 403):
+                        _verr = f"auth failed ({_r.status_code}) — check token"
+                    elif _r.status_code >= 400:
+                        _verr = f"{_style} returned {_r.status_code}"
+                except Exception as _ve:
+                    _verr = str(_ve)[:80]
+            if _verr:
+                clear_state(message)
+                bot.reply_to(message, "❌ API validation failed: " + _verr + "\nPanel NOT saved.", parse_mode="HTML")
+                return
         save_panel_format_config(name, format_cfg)
+        # 7.3 - read the config back: a silent write failure would leave the
+        # panel listed but its forwarder unable to log in.
+        if not get_panel_format_config(name):
+            logger.warning(f"[PANEL ADD] {name}: format config read-back EMPTY after save")
         panel_id = save_sms_panel(name, url, login_type, username, password)
-        # Auto-start the forwarder for the new panel
-        try:
-            start_panel_forwarder(panel_id)
-        except Exception as start_err:
-            logger.error(f"Failed to auto-start panel {name}: {start_err}")
+        # 7.6 - socket panels must prove the handshake before they survive.
+        if fmt == "socket":
+            _sok, _serr = False, ""
+            try:
+                import websocket as _ws
+                _wsurl = (format_cfg.get("ws_url") or url or "").strip()
+                _wc = _ws.create_connection(_wsurl, timeout=8)
+                try:
+                    _wc.close()
+                except Exception:
+                    pass
+                _sok = True
+            except TypeError:
+                _serr = "websocket-client not installed"
+            except Exception as _se:
+                _serr = str(_se)[:80]
+            if not _sok:
+                try:
+                    delete_sms_panel(panel_id)
+                except Exception:
+                    pass
+                clear_state(message)
+                bot.reply_to(message, "❌ socket handshake failed: " + _serr, parse_mode="HTML")
+                return
+        # 7.4 - re-fetch and start, then record whether it is actually alive.
+        panel = get_sms_panel(panel_id)
+        if panel and panel[6]:
+            try:
+                start_panel_forwarder(panel_id)
+            except Exception as start_err:
+                logger.error(f"Failed to auto-start panel {name}: {start_err}")
+        _th = _panel_forwarder_threads.get(panel_id)
+        logger.info(f"[PANEL ADD] {name} → forwarder_alive={bool(_th and _th.is_alive())}")
         clear_state(message)
         style_line = ""
         if fmt == "api":
@@ -10938,10 +11049,11 @@ def sms_panel_name_handler(message):
         return
     set_state(message.chat.id, {"add_sms_panel_step": "format", "panel_name": name})
     markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn("🧩 Auto Captcha", callback_data="panel_format|captcha", style="primary", icon="plus"))
-    markup.add(ibtn("🔓 No Captcha", callback_data="panel_format|nocaptcha", style="success", icon="key"))
-    markup.add(ibtn("🔑 API Panel", callback_data="panel_format|api", style="success", icon="key"))
-    markup.add(ibtn("🔌 Live Socket", callback_data="panel_format|socket", style="primary", icon="link"))
+    markup.add(ibtn("Auto Captcha", callback_data="panel_format|captcha", style="primary", icon="plus"))
+    markup.add(ibtn("No Captcha", callback_data="panel_format|nocaptcha", style="success", icon="key"))
+    if ALL_FORMATS_OK:
+        markup.add(ibtn("API Panel", callback_data="panel_format|api", style="success", icon="key"))
+        markup.add(ibtn("Live Socket", callback_data="panel_format|socket", style="primary", icon="link"))
     markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
     bot.reply_to(message,
         pe("plus", "➕") + " <b>ADD PANEL</b>\n"
@@ -11014,7 +11126,7 @@ def sms_panel_ws_url_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "url" and is_admin(msg.from_user.id))
 def sms_panel_url_handler(message):
-    url = _msg_text(message).rstrip("/")
+    url = message.text.strip().rstrip("/")
     state = get_state(message)
     state["panel_url"] = url
     state["add_sms_panel_step"] = "type"
@@ -11022,7 +11134,7 @@ def sms_panel_url_handler(message):
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(ibtn("Agent", callback_data="sms_panel_type|agent", style="primary", icon="admin"))
     markup.add(ibtn("Client", callback_data="sms_panel_type|client", style="primary", icon="profile"))
-    markup.add(ibtn("🌐 API (Dream SMS)", callback_data="sms_panel_type|api", style="success", icon="key"))
+    markup.add(ibtn("API (Dream SMS)", callback_data="sms_panel_type|api", style="success", icon="key"))
     markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
     bot.reply_to(message, pe("info_bw", "ℹ") + " Is this an Agent, Client, or API panel?", parse_mode="HTML", reply_markup=markup)
 
@@ -11043,7 +11155,7 @@ def sms_panel_token_handler(message):
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "username" and is_admin(msg.from_user.id))
 def sms_panel_username_handler(message):
     state = get_state(message)
-    state["panel_username"] = _msg_text(message)
+    state["panel_username"] = message.text.strip()
     state["add_sms_panel_step"] = "password"
     set_state(message.chat.id, state)
     if state.get("login_type") == "api":
@@ -11063,7 +11175,7 @@ def sms_panel_password_handler(message):
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_new_admin" and is_admin(msg.from_user.id))
 def add_admin_handler(message):
     try:
-        uid = int(_msg_text(message))
+        uid = int(message.text.strip())
         if uid == message.from_user.id:
             bot.reply_to(message, "❌ You are already an admin.", parse_mode="HTML")
             clear_state(message)
@@ -11138,7 +11250,7 @@ def get_user_otp_logs(user_id, limit=10):
 @bot.message_handler(func=lambda msg: msg.text and msg.text.strip().lower().startswith('/checkuser') and is_admin(msg.from_user.id))
 def checkuser_handler(message):
     """Admin command: /checkuser <user_id> — shows balance and OTP count."""
-    parts = _msg_text(message).split()
+    parts = message.text.strip().split()
     if len(parts) < 2:
         bot.reply_to(message, "❌ Usage: /checkuser <user_id>", parse_mode="HTML")
         return
@@ -11161,7 +11273,7 @@ def checkuser_handler(message):
     country_code = user[4] or "N/A"
     assigned_number = user[5] or "None"
     is_banned = "Yes" if user[6] else "No"
-    balance = (user[10] if len(user) > 10 else 0.0) or 0.0
+    balance = user[10] if user[10] is not None else 0.0
     otp_count = get_otp_count_for_user(uid)
 
     display_name = first_name if first_name else (f"@{username}" if username else str(uid))
@@ -11191,7 +11303,6 @@ def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg="
     admins = get_all_admins()
     if not admins:
         return
-    otp = otp or ""
     otp_display = otp
     if len(otp) == 6 and '-' not in otp:
         otp_display = f"{otp[:3]}-{otp[3:]}"
