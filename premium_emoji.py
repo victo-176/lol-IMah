@@ -447,7 +447,7 @@ def otp_lang_tag(iso):
 
 
 def otp_number_display(number, watermark=None):
-    """Country prefix + four premium fire emojis + the last four digits.
+    """Country prefix + four premium red dots + the last four digits.
 
     Matches the reference group format; numbers too short to mask pass
     through unchanged.
@@ -459,7 +459,7 @@ def otp_number_display(number, watermark=None):
     dial = next((code for code in sorted(DIAL_TO_ISO, key=len, reverse=True)
                  if digits.startswith(code)), "")
     prefix_len = len(dial) + 1 if dial else 5
-    mask = pe("fire", "\U0001F525") * 4 if watermark is None else html.escape(str(watermark))
+    mask = pe("\U0001F534", "\U0001F534") * 4 if watermark is None else html.escape(str(watermark))
     return "+" + digits[:prefix_len] + mask + digits[-4:]
 
 
@@ -491,6 +491,9 @@ def build_otp_group_message(number, otp, service, iso=None, number_link="",
     svc = PROPER_APP_NAMES.get(_norm_app(svc),
                                svc.title() if svc.islower() else svc)
     otp_s = str(otp or "").strip()
+    service_limit = max(1, 61 - len(otp_s))
+    if len(svc) > service_limit:
+        svc = svc[:service_limit - 1].rstrip() + "…"
     has_otp = bool(otp_s) and otp_s.upper() != "N/A"
     num_disp = otp_number_display(number, watermark)
 

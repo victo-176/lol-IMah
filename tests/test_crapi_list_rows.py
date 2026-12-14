@@ -78,7 +78,7 @@ msg, kb = botmod.build_otp_group_message(sms["phone"], sms["otp"], sms["service"
 plain = re.sub(r"<[^>]+>", "", msg)
 check("body is one short line, not the SMS dump", len(plain) < 60, repr(plain))
 check("no SMS body leaked into the text", "disclose" not in plain, repr(plain))
-check("premium fire mask rendered", "🔥🔥🔥🔥" in plain, repr(plain))
+check("premium red-dot mask rendered", "🔴🔴🔴🔴" in plain, repr(plain))
 check("copy button carries the real otp",
       kb["inline_keyboard"][0][0].get("copy_text", {}).get("text") == "539982",
       str(kb["inline_keyboard"][0][0]))

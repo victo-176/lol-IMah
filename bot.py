@@ -409,7 +409,7 @@ except Exception as _pe_err:
                     if digits.startswith(code) and len(code) > len(best):
                         best = code
                 prefix_end = len(best) + 1 if best else 5
-                disp = ("+" + digits[:prefix_end] + pe("fire", "🔥") * 4
+                disp = ("+" + digits[:prefix_end] + pe("🔴", "🔴") * 4
                         + digits[-4:])
         iso_v = str(iso or "UN").upper()
         svc = str(service or "OTP")
@@ -2140,6 +2140,7 @@ def get_user_by_number(number):
 # result for a minute so a busy panel does not hammer SQLite; uploads bump the
 # stamp below so new stock is seen immediately.
 _APP_LOOKUP_CACHE = {}
+_FOLDER_APP_LOOKUP_CACHE = {}
 _APP_LOOKUP_TTL = 60
 _APP_LOOKUP_STAMP = [0]
 
@@ -2148,6 +2149,52 @@ def invalidate_app_lookup():
     """Drop the number->app cache (called whenever stock changes)."""
     _APP_LOOKUP_STAMP[0] += 1
     _APP_LOOKUP_CACHE.clear()
+    _FOLDER_APP_LOOKUP_CACHE.clear()
+
+
+def get_app_for_folder_number(number, folder_name):
+    """Find the stock app when a panel has reported the number's folder name."""
+    target = clean_number(number)
+    folder = str(folder_name or '').strip()
+    if not target or not folder:
+        return ""
+    key = (target, folder.casefold())
+    stamp = _APP_LOOKUP_STAMP[0]
+    hit = _FOLDER_APP_LOOKUP_CACHE.get(key)
+    if hit and hit[0] == stamp and (time.time() - hit[1]) < _APP_LOOKUP_TTL:
+        return hit[2]
+    found = ""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            c = conn.cursor()
+            c.execute(
+                "SELECT app_name, numbers FROM combos "
+                "WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?)) ORDER BY id DESC",
+                (folder,))
+            rows = c.fetchall()
+        finally:
+            conn.close()
+        best_rank = None
+        for app_name, nums_json in rows:
+            try:
+                nums = json.loads(nums_json) if nums_json else []
+            except Exception:
+                continue
+            for n in nums:
+                tier = _combo_number_match(target, clean_number(n))
+                if tier is None:
+                    continue
+                rank = (tier[0], tier[1])
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    found = str(app_name or "").strip()
+    except Exception as e:
+        logger.debug(f"get_app_for_folder_number error: {e}")
+    if len(_FOLDER_APP_LOOKUP_CACHE) > 5000:
+        _FOLDER_APP_LOOKUP_CACHE.clear()
+    _FOLDER_APP_LOOKUP_CACHE[key] = (stamp, time.time(), found)
+    return found
 
 
 def get_app_for_number(number):
@@ -7053,7 +7100,7 @@ def _card_flag(key):
 def otp_mask_number(number, style='default'):
     """Mask a number the way the OTP group card shows it.
 
-    default -> +2348🔥🔥🔥🔥6177 (dial code, first subscriber digit, four premium fire emojis, last 4 digits)
+    default -> +2348🔴🔴🔴🔴6177 (dial code, first subscriber digit, four premium red dots, last 4 digits)
     last4   -> diamonds for every digit but the last 4
     none    -> full number with a leading +
     """
@@ -7074,14 +7121,14 @@ def otp_mask_number(number, style='default'):
             best = code
     prefix_len = len(best) + 1 if best else 2
     if len(digits) >= prefix_len + 4:
-        return ("+" + digits[:prefix_len] + pe("fire", "🔥") * 4
+        return ("+" + digits[:prefix_len] + pe("🔴", "🔴") * 4
                 + last4)
     if len(digits) > 4:
         return ('\u25c6' * (len(digits) - 4)) + last4
     return digits
 
 def _mask_card_number(number):
-    """Mask with four premium fire emoji: e.g. +2347🔥🔥🔥🔥6173.
+    """Mask with four premium red dots: e.g. +2347🔴🔴🔴🔴6173.
 
     Returns HTML suitable for a message body, not a code/copy tag.
     """
@@ -7100,11 +7147,11 @@ def _mask_card_number(number):
     if not best_dial:
         best_dial = digits[:1]
 
-    # Show dial code + first subscriber digit, then fire emoji, then last 4
+    # Show dial code + first subscriber digit, then red dots, then last 4
     prefix_end = len(best_dial) + 1
     if prefix_end + 4 > len(digits):
         return ('+' + digits) if digits else raw
-    return ("+" + digits[:prefix_end] + pe("fire", "🔥") * 4
+    return ("+" + digits[:prefix_end] + pe("🔴", "🔴") * 4
             + digits[-4:])
 
 def _card_excerpt(text, limit=900):
@@ -7199,7 +7246,7 @@ def _pretty_label(label):
         return _PRETTY_SERVICE_LABELS[key]
     if label.islower() or label.isupper():
         label = label[:1].upper() + label[1:].lower() if label.isupper() else label[:1].upper() + label[1:]
-    return label[:24]
+    return label if len(label) <= 24 else label[:23].rstrip() + '…'
 
 
 def normalize_app_label(raw=None, sms_text=None, number=None, extra_hints=None,
@@ -7226,6 +7273,14 @@ def normalize_app_label(raw=None, sms_text=None, number=None, extra_hints=None,
     for candidate in (raw, service_hint):
         label = _clean_raw_label(candidate, number)
         if label:
+            if use_stock and number:
+                try:
+                    stock_app = get_app_for_folder_number(number, label)
+                except Exception:
+                    stock_app = ''
+                stock_app = _clean_raw_label(stock_app, number)
+                if stock_app:
+                    return _pretty_label(stock_app)
             return _pretty_label(label)
 
     detected = ''
