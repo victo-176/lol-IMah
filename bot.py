@@ -7425,7 +7425,7 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
             pass
     if money_on and balance is not None:
         try:
-            fb_parts.append("BAL: " + format(float(balance), '.3f'))
+            fb_parts.append("BAL: " + format(float(balance), '.4f'))
         except (TypeError, ValueError):
             pass
     fallback = "\n".join(p for p in fb_parts if p)
@@ -7488,7 +7488,7 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
             pass
         try:
             if balance is not None:
-                new_balance = format(float(balance), '.3f')
+                new_balance = format(float(balance), '.4f')
                 money_cells.append(card_button("Bal " + new_balance,
                                                callback_data="otp_card_money",
                                                style="danger", icon="dollar"))
