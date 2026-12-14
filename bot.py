@@ -410,11 +410,11 @@ except Exception as _pe_err:
                     if digits.startswith(code) and len(code) > len(best):
                         best = code
                 prefix_end = len(best) + 1 if best else 5
-                disp = "+" + digits[:prefix_end] + "●○●○" + digits[-4:]
+                disp = "+" + digits[:prefix_end] + "○●○●" + digits[-4:]
         iso_v = str(iso or "UN").upper()
         svc = str(service or "OTP")
         otp_s = str(otp or "")
-        text = f"#{iso_v} 🔥 <code>{disp}</code>"
+        text = f"#{iso_v} 🔥 {disp}"
         rows = []
         if otp_s:
             rows.append([{"text": f"🔥 {svc} | {otp_s}", "copy_text": {"text": otp_s}}])
@@ -7028,7 +7028,7 @@ def _card_flag(key):
 def otp_mask_number(number, style='default'):
     """Mask a number the way the OTP group card shows it.
 
-    default -> +2348●○●○6177 (dial code, first subscriber digit, exact watermark, last 4 digits)
+    default -> +2348○●○●6177 (dial code, first subscriber digit, exact watermark, last 4 digits)
     last4   -> diamonds for every digit but the last 4
     none    -> full number with a leading +
     """
@@ -7048,13 +7048,13 @@ def otp_mask_number(number, style='default'):
         if digits.startswith(code) and len(code) > len(best):
             best = code
     if best and len(digits) > len(best) + 4:
-        return "+" + digits[:len(best) + 1] + "●○●○" + last4
+        return "+" + digits[:len(best) + 1] + "○●○●" + last4
     if len(digits) > 4:
         return ('\u25c6' * (len(digits) - 4)) + last4
     return digits
 
 def _mask_card_number(number):
-    """Mask with exactly four U+058E (֎): e.g. +2347֎֎֎֎6173.
+    """Mask with the plain-text watermark: e.g. +2347○●○●6173.
 
     Plain text only — callers must NOT wrap this in <code> so it is not
     tappable/copyable. Only the OTP button should be copyable.
@@ -7074,11 +7074,11 @@ def _mask_card_number(number):
     if not best_dial:
         best_dial = digits[:1]
 
-    # Show dial code + first subscriber digit, then four ֎, then last 4
+    # Show dial code + first subscriber digit, then the watermark, then last 4
     prefix_end = len(best_dial) + 1
     if prefix_end + 4 > len(digits):
         return ('+' + digits) if digits else raw
-    return '+' + digits[:prefix_end] + '֎֎֎֎' + digits[-4:]
+    return '+' + digits[:prefix_end] + '○●○●' + digits[-4:]
 
 def _card_excerpt(text, limit=900):
     """Plain-text SMS body, trimmed for the card."""
@@ -7278,9 +7278,10 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                     header=None, lang=None):
     """Build DM / group OTP cards.
 
-    GROUP — one green copy button only:
-        🇳🇬 #NG 🔥 +2347֎֎֎֎2781
+    GROUP — one green copy button and NUMBER / CHANNEL buttons:
+        🇳🇬 #NG 🔥 +2347○●○●2781
         [green] 🔥 HelaBet | 177044
+        [blue] NUMBER  |  [blue] CHANNEL
 
     DM — number | app on the text line:
         🇳🇬 #NG 🔥 +2347֎֎֎֎2781 | HelaBet
@@ -7382,8 +7383,8 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                 b.custom_copy_text = str(copy_text_str)
             return b
 
-    # Single green copy button — Group: Service | OTP ; DM: ISO | Header
-    # No link emoji, no NUMBER/CHANNEL row on groups.
+    # Single green copy button — Group: Service | OTP ; DM: ISO | Header.
+    # The service label intentionally has no link emoji.
     if has_code:
         if for_group:
             copy_label = (str(svc or 'OTP')[:28] + " | " + otp_plain)[:64]
@@ -7413,7 +7414,17 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         if money_cells:
             markup.row(*money_cells)
 
-    # Groups: NO NUMBER / CHANNEL buttons (user request)
+    if for_group:
+        link_buttons = []
+        if number_link:
+            link_buttons.append(card_button("NUMBER", style="primary",
+                                            icon="phone", url=number_link))
+        if channel_link:
+            link_buttons.append(card_button("CHANNEL", style="primary",
+                                            icon="announcement", url=channel_link))
+        if link_buttons:
+            markup.row(*link_buttons)
+
     if (not for_group) and _card_flag('otp_card_botlink'):
         link = channel_link or get_setting('bot_link') or ''
         if link:
@@ -7456,7 +7467,7 @@ def send_otp_card_dm(chat_id, number, otp, service=None, iso=None, *, sms_text=N
 
 def build_group_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
                          number_link=None, channel_link=None):
-    """Group post: same heading line, single copy button, never any money."""
+    """Group post: masked number, copyable OTP, and optional link buttons."""
     text, kb, _fallback = _otp_card_parts(
         number, otp, service, iso, sms_text=sms_text, for_group=True,
         number_link=number_link, channel_link=channel_link)
