@@ -410,7 +410,8 @@ except Exception as _pe_err:
                     if digits.startswith(code) and len(code) > len(best):
                         best = code
                 prefix_end = len(best) + 1 if best else 5
-                disp = "+" + digits[:prefix_end] + "○●○●" + digits[-4:]
+                disp = ("+" + digits[:prefix_end] + pe("fire", "🔥") * 4
+                        + digits[-4:])
         iso_v = str(iso or "UN").upper()
         svc = str(service or "OTP")
         otp_s = str(otp or "")
@@ -5301,7 +5302,7 @@ def clean_number(number):
     return re.sub(r'\D', '', str(number))
 
 def mask_number(number):
-    """Public mask helper — same ֎ style as OTP cards."""
+    """Public HTML mask helper — same premium fire style as OTP cards."""
     return _mask_card_number(number)
 
 
@@ -7028,7 +7029,7 @@ def _card_flag(key):
 def otp_mask_number(number, style='default'):
     """Mask a number the way the OTP group card shows it.
 
-    default -> +2348○●○●6177 (dial code, first subscriber digit, exact watermark, last 4 digits)
+    default -> +2348🔥🔥🔥🔥6177 (dial code, first subscriber digit, four premium fire emojis, last 4 digits)
     last4   -> diamonds for every digit but the last 4
     none    -> full number with a leading +
     """
@@ -7047,17 +7048,18 @@ def otp_mask_number(number, style='default'):
     for code in COUNTRY_CODES:
         if digits.startswith(code) and len(code) > len(best):
             best = code
-    if best and len(digits) > len(best) + 4:
-        return "+" + digits[:len(best) + 1] + "○●○●" + last4
+    prefix_len = len(best) + 1 if best else 2
+    if len(digits) >= prefix_len + 4:
+        return ("+" + digits[:prefix_len] + pe("fire", "🔥") * 4
+                + last4)
     if len(digits) > 4:
         return ('\u25c6' * (len(digits) - 4)) + last4
     return digits
 
 def _mask_card_number(number):
-    """Mask with the plain-text watermark: e.g. +2347○●○●6173.
+    """Mask with four premium fire emoji: e.g. +2347🔥🔥🔥🔥6173.
 
-    Plain text only — callers must NOT wrap this in <code> so it is not
-    tappable/copyable. Only the OTP button should be copyable.
+    Returns HTML suitable for a message body, not a code/copy tag.
     """
     raw = str(number or '').strip()
     digits = re.sub(r'\D', '', raw)
@@ -7074,11 +7076,12 @@ def _mask_card_number(number):
     if not best_dial:
         best_dial = digits[:1]
 
-    # Show dial code + first subscriber digit, then the watermark, then last 4
+    # Show dial code + first subscriber digit, then fire emoji, then last 4
     prefix_end = len(best_dial) + 1
     if prefix_end + 4 > len(digits):
         return ('+' + digits) if digits else raw
-    return '+' + digits[:prefix_end] + '○●○●' + digits[-4:]
+    return ("+" + digits[:prefix_end] + pe("fire", "🔥") * 4
+            + digits[-4:])
 
 def _card_excerpt(text, limit=900):
     """Plain-text SMS body, trimmed for the card."""
@@ -7279,12 +7282,12 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     """Build DM / group OTP cards.
 
     GROUP — one green copy button and NUMBER / CHANNEL buttons:
-        🇳🇬 #NG 🔥 +2347○●○●2781
+        🇳🇬 #NG 🔥 +2347🔥🔥🔥🔥2781
         [green] 🔥 HelaBet | 177044
         [blue] NUMBER  |  [blue] CHANNEL
 
     DM — number | app on the text line:
-        🇳🇬 #NG 🔥 +2347֎֎֎֎2781 | HelaBet
+        🇳🇬 #NG 🔥 +2347🔥🔥🔥🔥2781 | HelaBet
         [green] 🔥 NG | Matrixx
         [blue] Added +0.007  |  [red] Bal …
     """
@@ -7298,9 +7301,10 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     digits = re.sub(r'\D', '', str(number or ''))
     full_number = ('+' + digits) if digits else str(number or '').strip()
     try:
-        display_number = _mask_card_number(full_number) if digits else full_number
+        display_number = (_mask_card_number(full_number) if digits
+                          else html_mod.escape(full_number))
     except Exception:
-        display_number = full_number
+        display_number = html_mod.escape(full_number)
 
     try:
         flag = country_flag(number)
@@ -7316,7 +7320,7 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     line_parts.append(html_mod.escape('#' + iso_v))
     line_parts.append(fire)
     if display_number:
-        line_parts.append(html_mod.escape(display_number))
+        line_parts.append(display_number)
     # DM only:  number | AppName
     if (not for_group) and svc:
         line_parts.append('|')
