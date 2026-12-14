@@ -4401,9 +4401,9 @@ def _prune_stale_traffic(lock):
 def get_traffic_rows(limit=25):
     """Traffic rows inside the rolling window, with each entry's share.
 
-    Rows are merged case-insensitively ("WhatsApp" + "whatsapp" + "Whatsapp"
-    are one route) and anything still labelled unknown/blank is shown as the
-    app we can resolve for that route, else "SMS" — never "unknown".
+    Rows     are merged case-insensitively ("WhatsApp" + "whatsapp" + "Whatsapp"
+    are one route). Numeric sender IDs are valid service names and must not be
+    collapsed into the generic "SMS" label.
     """
     window = _traffic_window_seconds()
     cutoff = int(time.time()) - window
@@ -4428,7 +4428,9 @@ def get_traffic_rows(limit=25):
     order = []
     for app, ctry, cnt in raw_rows:
         raw_app = str(app or '').strip()
-        label = 'SMS' if is_junk_app_label(raw_app) else _pretty_label(raw_app)
+        numeric_sender = _numeric_sender_label(raw_app)
+        label = numeric_sender or (
+            'SMS' if is_junk_app_label(raw_app) else _pretty_label(raw_app))
         label = label or 'SMS'
         ctry_l = re.sub(r'\s+', ' ', str(ctry or '')).strip()
         key = (label.lower(), ctry_l.lower())

@@ -47,6 +47,14 @@ if folder_without_matching_number != "WhatsApp":
         f"{folder_without_matching_number!r}"
     )
 
+bot.log_traffic("14154981865", "Nigeria")
+traffic_rows, _traffic_total = bot.get_traffic_rows()
+if not traffic_rows or traffic_rows[0][0] != "14154981865":
+    raise SystemExit(
+        "numeric sender ID was collapsed to SMS in traffic: "
+        f"{traffic_rows!r}"
+    )
+
 dm_text, _ = bot.build_otp_card(
     "+2348012345678", "123456", "All In One", "NG", price=0.1, balance=5.0
 )
@@ -67,5 +75,6 @@ if len(copy_label) > 64 or not copy_label.endswith(" | 123456"):
 
 print("PASS: folder labels resolve to shortened stock app names")
 print("PASS: numeric sender IDs are preserved and folder names are not shown as services")
+print("PASS: traffic screen displays numeric sender IDs instead of SMS")
 print("PASS: bot DM and shared group number masks use premium red dots")
 print("PASS: long group app names are shortened within Telegram button limits")
