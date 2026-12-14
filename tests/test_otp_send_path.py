@@ -60,9 +60,9 @@ markup = json.loads(payload["reply_markup"])
 copy_btn = markup["inline_keyboard"][0][0]
 row2 = markup["inline_keyboard"][1]
 check("copy_text carries real OTP", copy_btn.get("copy_text", {}).get("text") == "030061", str(copy_btn))
-check("copy button green + app icon",
+check("copy button green + fire icon",
       copy_btn.get("style") == "success"
-      and copy_btn.get("icon_custom_emoji_id") == "5364111181415996352", str(copy_btn))
+      and copy_btn.get("icon_custom_emoji_id") == bot.premium_icon("fire"), str(copy_btn))
 check("copy label = Service | OTP", "PayPal | 030061" in copy_btn["text"], copy_btn["text"])
 check("NUMBER/CHANNEL urls",
       row2[0].get("url") == "https://t.me/num" and row2[1].get("url") == "https://t.me/ch", str(row2))

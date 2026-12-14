@@ -456,9 +456,10 @@ def otp_number_display(number, watermark="●○●○"):
     digits = re.sub(r"\D", "", n)
     if len(digits) < 10:
         return n
-    if not n.startswith("+"):
-        n = "+" + digits
-    return n[:5] + watermark + n[-4:]
+    dial = next((code for code in sorted(DIAL_TO_ISO, key=len, reverse=True)
+                 if digits.startswith(code)), "")
+    prefix_len = len(dial) + 1 if dial else 5
+    return "+" + digits[:prefix_len] + watermark + digits[-4:]
 
 
 def build_otp_group_message(number, otp, service, iso=None, number_link="",
@@ -466,10 +467,10 @@ def build_otp_group_message(number, otp, service, iso=None, number_link="",
                             watermark="●○●○"):
     """Build the OTP group post: ``(text, reply_markup)``.
 
-    Layout (reference screenshots, with the REAL otp):
+    Layout:
 
-        {flag} #ZW {app} +2637●○●○8206
-        [ green full-width: {app icon} ⧉ Service | <real OTP> ]
+        {flag} #ZW {fire} +2637●○●○8206
+        [ green full-width: {fire} {link} Service | <real OTP> ]
         [ blue NUMBER ] [ blue CHANNEL ]
 
     The body is passed through premiumize() before returning, so every
@@ -492,24 +493,25 @@ def build_otp_group_message(number, otp, service, iso=None, number_link="",
     has_otp = bool(otp_s) and otp_s.upper() != "N/A"
     num_disp = html.escape(otp_number_display(number, watermark))
 
-    # Line 1: flag, #ISO tag, app icon, watermark number.
+    # Line 1: premium flag, ISO code, premium fire, masked phone number.
     if iso:
         flag_glyph = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in iso)
-        flag_id = PREMIUM_FLAG_IDS.get(iso)
-        flag = (f'<tg-emoji emoji-id="{flag_id}">{flag_glyph}</tg-emoji>'
-                if flag_id and PREMIUM_EMOJI_OK else flag_glyph)
+        flag = pe(iso, flag_glyph)
         parts = [flag, "#" + iso]
     else:
-        parts = ["\U0001F30D"]  # 🌍 when the country cannot be derived
-    parts += [app_emoji_html(svc), num_disp]
+        parts = [pe("earth", "\U0001F30D")]
+    parts += [pe("fire", "\U0001F525"), num_disp]
     text = premiumize(" ".join(parts))
 
-    app_id = app_icon_id(svc)
+    fire_id = premium_icon("fire")
     rows = []
     if has_otp:
-        copy_btn = {"text": f"⧉ {svc} | {otp_s}", "style": "success"}
-        if app_id:
-            copy_btn["icon_custom_emoji_id"] = app_id
+        link_markup = pe("link", "\U0001F517")
+        link_glyph = re.sub(r'^<tg-emoji emoji-id="\d+">(.*?)</tg-emoji>$',
+                            r'\1', link_markup)
+        copy_btn = {"text": f"{link_glyph} {svc} | {otp_s}", "style": "success"}
+        if fire_id:
+            copy_btn["icon_custom_emoji_id"] = fire_id
         if copy_mode == "callback":
             copy_btn["callback_data"] = ("copy_" + otp_s)[:64]
         else:

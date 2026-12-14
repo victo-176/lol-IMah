@@ -151,12 +151,16 @@ def main():
         fails.append(f"builder text has no premium emoji: {text!r}")
     if "+2637●○●○8206" not in text:
         fails.append(f"builder text misses the watermark number: {text!r}")
+    if "PayPal" in text or "app" in text.lower():
+        fails.append(f"service/app name should not appear in the group body: {text!r}")
+    if not re.search(r'<tg-emoji emoji-id="\d+">🔥</tg-emoji>', text):
+        fails.append(f"builder body misses the premium fire emoji: {text!r}")
     if text.count("\n") != 0:
         fails.append(f"builder text should be exactly one line: {text!r}")
     if "030061" in text:
         fails.append(f"the demo OTP leaked into the message body: {text!r}")
     else:
-        print("PASS: reference layout = flag #ISO app watermark-number")
+        print("PASS: reference layout = flag #ISO fire masked-number")
 
     # 11. Green copy button with the REAL otp; blue NUMBER/CHANNEL buttons.
     copy_btn = kb["inline_keyboard"][0][0]
@@ -167,8 +171,10 @@ def main():
         fails.append(f"copy label is not `Service | OTP`: {copy_btn['text']!r}")
     if copy_btn.get("style") != "success":
         fails.append(f"copy button is not green (style=success): {copy_btn}")
-    if copy_btn.get("icon_custom_emoji_id") != "5364111181415996352":
-        fails.append(f"copy button icon is not the PayPal app id: {copy_btn}")
+    if copy_btn.get("icon_custom_emoji_id") != premium_emoji.premium_icon("fire"):
+        fails.append(f"copy button icon is not the premium fire id: {copy_btn}")
+    if "🔗 PayPal | 030061" not in copy_btn["text"]:
+        fails.append(f"copy button misses link icon before service: {copy_btn['text']!r}")
     if (row2[0].get("url") != "https://t.me/num"
             or row2[1].get("url") != "https://t.me/ch"):
         fails.append(f"NUMBER/CHANNEL urls wrong: {row2}")
