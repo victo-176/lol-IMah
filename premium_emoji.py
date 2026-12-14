@@ -67,6 +67,7 @@ PREMIUM_EMOJI_OK = os.environ.get("PREMIUM_EMOJI", "1") == "1"
 # Semantic name -> (glyph, custom emoji id). Named entries win over the body
 # map for the same glyph; when two names share a glyph the first one wins.
 PREMIUM_NAMED = {
+    "dollar": ("\U0001F4B5", "5348469219761626211"),
     "ok":     ("✅", "5352694861990501856"),
     "no":     ("❌", "6267000941547885720"),
     "warn":   ("⚠️", "5336944168944047463"),
