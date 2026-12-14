@@ -2229,12 +2229,10 @@ def _combo_number_match(target, cn):
     return None
 
 def get_price_for_number(number, app_hint=None):
-    """Return the combo-specific price_per_otp for a number, or None if unset.
+    """Return the combo/folder price_per_otp for a number, or None if unset.
 
-    The incoming number is normalised the same way combo entries are, so a
-    '+', spaces or a missing country code can't silently drop the custom price.
-    When a number appears in more than one combo, the row matching *app_hint*
-    wins, then the strongest number match, then the longest one.
+    Prefer rows whose app_name OR folder_name matches app_hint, then the
+    strongest number match. Only rows with a positive price_per_otp count.
     """
     if not number:
         return None
@@ -2245,7 +2243,10 @@ def get_price_for_number(number, app_hint=None):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("SELECT numbers, app_name, price_per_otp FROM combos")
+        try:
+            c.execute("SELECT numbers, app_name, price_per_otp, folder_name FROM combos")
+        except Exception:
+            c.execute("SELECT numbers, app_name, price_per_otp, NULL FROM combos")
         rows = c.fetchall()
         conn.close()
     except Exception as e:
@@ -2253,39 +2254,52 @@ def get_price_for_number(number, app_hint=None):
         return None
 
     best = None  # (rank, price) — highest rank wins
-    for nums_json, row_app, price in rows:
+    for row in rows:
+        nums_json = row[0]
+        row_app = row[1]
+        price = row[2]
+        folder = row[3] if len(row) > 3 else None
         try:
             p = float(price)
         except (TypeError, ValueError):
-            continue  # unset — keep looking for a row that does set it
+            continue
+        if p <= 0:
+            continue
         try:
-            nums = json.loads(nums_json)
+            nums = json.loads(nums_json) if isinstance(nums_json, str) else (nums_json or [])
         except Exception:
             continue
-        app_match = bool(hint_l) and str(row_app or "").strip().lower() == hint_l
+        app_l = str(row_app or "").strip().lower()
+        folder_l = str(folder or "").strip().lower()
+        # Strong match if hint equals app OR folder name
+        app_match = bool(hint_l) and (hint_l == app_l or hint_l == folder_l or
+                                       (hint_l and app_l and hint_l in app_l) or
+                                       (hint_l and folder_l and hint_l in folder_l))
         for n in nums:
             tier = _combo_number_match(target, clean_number(n))
             if tier is None:
                 continue
-            rank = (app_match, tier[0], tier[1])
+            rank = (1 if app_match else 0, tier[0], tier[1])
             if best is None or rank > best[0]:
                 best = (rank, p)
     return best[1] if best else None
 
 def get_credit_mode():
-    """'max' (default) = the higher of combo price and global rate wins.
-    'combo' = the combo's own price wins, global rate only as fallback."""
-    mode = str(get_setting('credit_mode') or 'max').strip().lower()
-    return mode if mode in ('max', 'combo') else 'max'
+    """'combo' (default) = folder/combo price_per_otp wins when set.
+    'max' = the higher of combo price and global rate wins."""
+    mode = str(get_setting('credit_mode') or 'combo').strip().lower()
+    return mode if mode in ('max', 'combo') else 'combo'
 
 
 def resolve_credit_price(number, app_hint=None):
     """What one OTP on this number pays, guaranteed > 0.
 
-    In 'max' mode a combo that was uploaded with a small price cannot drag the
-    user below the global per-OTP rate: the credit is the larger of the two, so
-    nobody is under-paid because their row was uploaded cheap. Flip the admin
-    switch to 'combo' to pay the combo price exactly.
+    Priority:
+      1. Combo / folder price_per_otp when set for this number (custom wins).
+      2. Global otp_price as fallback only.
+
+    credit_mode='max' still available: uses max(combo, global).
+    credit_mode='combo' (default behaviour when unset): uses folder price exactly.
     """
     try:
         base = float(get_otp_price() or 0.006)
@@ -2301,12 +2315,15 @@ def resolve_credit_price(number, app_hint=None):
     if combo is not None and combo <= 0:
         combo = None
 
-    if combo is None:
-        price = base
-    elif get_credit_mode() == 'combo':
-        price = combo
+    # Custom folder/combo price always wins when present unless admin
+    # explicitly forces 'max' mode.
+    if combo is not None:
+        if get_credit_mode() == 'max':
+            price = max(combo, base)
+        else:
+            price = combo  # 'combo' mode OR default: honour the folder price
     else:
-        price = max(combo, base)
+        price = base
     return round(max(price, 0.000001), 6)
 
 
@@ -5284,19 +5301,10 @@ def clean_number(number):
     return re.sub(r'\D', '', str(number))
 
 def mask_number(number):
-    """Mask middle digits for group posts. Keeps + and country prefix visible."""
-    raw = str(number or "").strip()
-    digits = re.sub(r"\D", "", raw)
-    if len(digits) < 10:
-        return raw
-    # Keep the dialing prefix + first subscriber digit, then ●○●○.
-    prefix = "+" if raw.startswith("+") or len(digits) >= 11 else ""
-    best = ''
-    for code in COUNTRY_CODES:
-        if digits.startswith(code) and len(code) > len(best):
-            best = code
-    visible_prefix = len(best) + 1 if best and len(best) + 5 <= len(digits) else 5
-    return prefix + digits[:visible_prefix] + "●○●○" + digits[-4:]
+    """Public mask helper — same ֎ style as OTP cards."""
+    return _mask_card_number(number)
+
+
 
 def extract_otp(message):
     patterns = [
@@ -7046,23 +7054,31 @@ def otp_mask_number(number, style='default'):
     return digits
 
 def _mask_card_number(number):
-    """Return the reference card mask: dial-prefix + one digit + ●○●○ + last 4."""
+    """Mask with exactly four U+058E (֎): e.g. +2347֎֎֎֎6173.
+
+    Plain text only — callers must NOT wrap this in <code> so it is not
+    tappable/copyable. Only the OTP button should be copyable.
+    """
     raw = str(number or '').strip()
     digits = re.sub(r'\D', '', raw)
     if len(digits) < 8:
         return ('+' + digits) if digits else raw
 
     best_dial = ''
-    for dial in COUNTRY_CODES:
-        if digits.startswith(dial) and len(dial) > len(best_dial):
-            best_dial = dial
+    try:
+        for dial in COUNTRY_CODES:
+            if digits.startswith(dial) and len(dial) > len(best_dial):
+                best_dial = dial
+    except Exception:
+        best_dial = ''
     if not best_dial:
         best_dial = digits[:1]
 
+    # Show dial code + first subscriber digit, then four ֎, then last 4
     prefix_end = len(best_dial) + 1
     if prefix_end + 4 > len(digits):
         return ('+' + digits) if digits else raw
-    return '+' + digits[:prefix_end] + '●○●○' + digits[-4:]
+    return '+' + digits[:prefix_end] + '֎֎֎֎' + digits[-4:]
 
 def _card_excerpt(text, limit=900):
     """Plain-text SMS body, trimmed for the card."""
@@ -7260,7 +7276,17 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                     price=None, balance=None, app_hint=None, user_id=None,
                     for_group=False, number_link=None, channel_link=None,
                     header=None, lang=None):
-    """Build the exact DM/group OTP cards used by the forwarding paths."""
+    """Build DM / group OTP cards.
+
+    GROUP — one green copy button only:
+        🇳🇬 #NG 🔥 +2347֎֎֎֎2781
+        [green] 🔥 HelaBet | 177044
+
+    DM — number | app on the text line:
+        🇳🇬 #NG 🔥 +2347֎֎֎֎2781 | HelaBet
+        [green] 🔥 NG | Matrixx
+        [blue] Added +0.007  |  [red] Bal …
+    """
     otp_plain = str(otp or '').strip()
     has_code = otp_plain.upper() not in _NO_CODE_VALUES
     iso_v = str(iso or '').strip().upper() or 'UN'
@@ -7270,12 +7296,10 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
 
     digits = re.sub(r'\D', '', str(number or ''))
     full_number = ('+' + digits) if digits else str(number or '').strip()
-    display_number = full_number
-    if digits:
-        try:
-            display_number = _mask_card_number(full_number)
-        except Exception:
-            display_number = full_number
+    try:
+        display_number = _mask_card_number(full_number) if digits else full_number
+    except Exception:
+        display_number = full_number
 
     try:
         flag = country_flag(number)
@@ -7283,13 +7307,19 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         flag = ''
 
     fire = pe('fire', '\U0001F525')
+
+    # Plain text number (NO <code>) so it is not tappable/copyable
     line_parts = []
     if flag:
         line_parts.append(flag)
     line_parts.append(html_mod.escape('#' + iso_v))
     line_parts.append(fire)
     if display_number:
-        line_parts.append('<code>' + html_mod.escape(display_number) + '</code>')
+        line_parts.append(html_mod.escape(display_number))
+    # DM only:  number | AppName
+    if (not for_group) and svc:
+        line_parts.append('|')
+        line_parts.append(html_mod.escape(str(svc)))
     text = ' '.join(p for p in line_parts if p)
 
     money_on = not for_group
@@ -7320,54 +7350,47 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
 
     def card_button(label, *, style, icon, copy_text_str=None,
                     callback_data=None, url=None):
-        pe_tag = pe(icon, None)
-        icon_id = premium_icon(icon)
-        kwargs = {'text': label}
+        text_lbl, icon_id = _btn_text_and_icon(str(label), icon, None)
+        kwargs = {"text": text_lbl}
         if copy_text_str:
-            try:
-                copy_btn = types.CopyTextButton(text=str(copy_text_str)) if hasattr(types, "CopyTextButton") else None
-                if copy_btn:
-                    kwargs['copy_text'] = copy_btn
-                    kwargs['callback_data'] = None
-                else:
-                    kwargs['callback_data'] = callback_data or "fake_copy_btn"
-            except Exception:
-                kwargs['callback_data'] = callback_data or "fake_copy_btn"
-        elif url:
-            kwargs['url'] = url
-        elif callback_data:
-            kwargs['callback_data'] = callback_data
+            kwargs["callback_data"] = callback_data or "fake_copy_btn"
+        else:
+            if callback_data:
+                kwargs["callback_data"] = callback_data
+            if url:
+                kwargs["url"] = url
         try:
+            copy_btn = (types.CopyTextButton(text=str(copy_text_str))
+                        if copy_text_str and hasattr(types, "CopyTextButton") else None)
             return types.InlineKeyboardButton(
-                text=label,
-                url=url,
-                callback_data=None if copy_text_str and 'copy_text' in kwargs else callback_data,
-                copy_text=kwargs.get('copy_text'),
+                text=text_lbl,
+                url=None if copy_btn else url,
+                callback_data=None if copy_btn else kwargs.get("callback_data"),
+                copy_text=copy_btn,
                 style=style,
                 icon_custom_emoji_id=icon_id
             )
         except TypeError:
-            b = types.InlineKeyboardButton(**{k: v for k, v in kwargs.items()
-                                               if k in ('text', 'url', 'callback_data')})
+            b = types.InlineKeyboardButton(
+                **{k: v for k, v in kwargs.items() if k in ('text', 'url', 'callback_data')}
+            )
             if style:
                 b.style = style
             if icon_id:
                 b.icon_custom_emoji_id = icon_id
-            if pe_tag and copy_text_str:
+            if copy_text_str:
                 b.custom_copy_text = str(copy_text_str)
             return b
 
+    # Single green copy button — Group: Service | OTP ; DM: ISO | Header
+    # No link emoji, no NUMBER/CHANNEL row on groups.
     if has_code:
         if for_group:
             copy_label = (str(svc or 'OTP')[:28] + " | " + otp_plain)[:64]
-            pe('link', '\U0001F517')
-            copy_label = "\U0001F517 " + copy_label
-            markup.row(card_button(copy_label, style="success", icon="fire",
-                                   copy_text_str=otp_plain))
         else:
             copy_label = (iso_v + " | " + header)[:64]
-            markup.row(card_button(copy_label, style="success", icon="fire",
-                                   copy_text_str=otp_plain))
+        markup.row(card_button(copy_label, style="success", icon="fire",
+                               copy_text_str=otp_plain))
 
     if money_on:
         money_cells = []
@@ -7390,21 +7413,8 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         if money_cells:
             markup.row(*money_cells)
 
-    if for_group:
-        n_link = number_link or get_setting('number_link') or get_setting('bot_link') or ''
-        c_link = channel_link or get_setting('channel_link') or ''
-        link_cells = []
-        if n_link:
-            pe('phone', '\U0001F4DE')
-            link_cells.append(card_button("NUMBER", url=n_link,
-                                          style="primary", icon="phone"))
-        if c_link:
-            pe('announcement', '\U0001F4E2')
-            link_cells.append(card_button("CHANNEL", url=c_link,
-                                          style="primary", icon="announcement"))
-        if link_cells:
-            markup.row(*link_cells)
-    elif _card_flag('otp_card_botlink'):
+    # Groups: NO NUMBER / CHANNEL buttons (user request)
+    if (not for_group) and _card_flag('otp_card_botlink'):
         link = channel_link or get_setting('bot_link') or ''
         if link:
             markup.row(ibtn("BOT", url=link, style="primary", icon="link"))
@@ -7413,6 +7423,8 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     if not kb.get("inline_keyboard"):
         kb = None
     return text, kb, fallback
+
+
 
 
 def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
