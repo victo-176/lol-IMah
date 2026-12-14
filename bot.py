@@ -370,9 +370,58 @@ def load_premium_emojis(path=None):
 # The OTP group post format (text + inline keyboard) is built by the shared
 # dep-free module so every sender — bot.py's three forwarders and
 # temp_numbers_panel.py — posts exactly the same layout with the same ids.
-from premium_emoji import (build_otp_group_message, APP_GLYPHS,
-                           APP_ICON_ALIASES, ENVELOPE_APPS,
-                           kb_without_copy as _kb_without_copy)
+try:
+    from premium_emoji import (build_otp_group_message, APP_GLYPHS,
+                               APP_ICON_ALIASES, ENVELOPE_APPS,
+                               kb_without_copy as _kb_without_copy)
+except Exception as _pe_err:
+    logging.error(f"premium_emoji import failed: {_pe_err} — using built-in fallbacks")
+    APP_GLYPHS = {"envelope": "✉️", "default": "🔥", "fire": "🔥"}
+    APP_ICON_ALIASES = {}
+    ENVELOPE_APPS = set()
+    def _kb_without_copy(markup, otp=None):
+        if not markup:
+            return None
+        rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+        if rows is None:
+            return None
+        out = []
+        for row in rows:
+            nr = []
+            for b in row:
+                if not isinstance(b, dict):
+                    continue
+                nb = {"text": str(b.get("text") or "OK")}
+                if b.get("url"):
+                    nb["url"] = b["url"]
+                else:
+                    nb["callback_data"] = str(b.get("callback_data") or (f"copy_{otp}" if otp else "noop"))[:64]
+                nr.append(nb)
+            if nr:
+                out.append(nr)
+        return {"inline_keyboard": out} if out else None
+    def build_otp_group_message(number, otp, service=None, iso=None, number_link=None, channel_link=None, **kwargs):
+        import re as _re
+        digits = _re.sub(r"\D", "", str(number or ""))
+        disp = ("+" + digits) if digits else str(number or "")
+        if len(digits) >= 10:
+            disp = "+" + digits[:4] + "○○○○○" + digits[-4:]
+        iso_v = str(iso or "UN").upper()
+        svc = str(service or "OTP")
+        otp_s = str(otp or "")
+        text = f"#{iso_v} 🔥 <code>{disp}</code>"
+        rows = []
+        if otp_s:
+            rows.append([{"text": f"🔥 {svc} | {otp_s}", "copy_text": {"text": otp_s}}])
+        link_row = []
+        if number_link:
+            link_row.append({"text": "NUMBER", "url": number_link})
+        if channel_link:
+            link_row.append({"text": "CHANNEL", "url": channel_link})
+        if link_row:
+            rows.append(link_row)
+        return text, ({"inline_keyboard": rows} if rows else None)
+
 
 PREMIUM_ICONS, _flags_loaded = load_premium_emojis()
 
@@ -1919,11 +1968,16 @@ def get_user_display(user_id):
     return str(user_id)
 
 def save_user(user_id, username="", first_name="", last_name="", country_code=None, assigned_number=None, private_combo_country=None, balance=None):
+    # Read outside the write lock so we never nest SQLite connections under _db_lock
+    # (that pattern deadlocks under load and surfaces as "An error occurred" on /start).
+    try:
+        existing = get_user(user_id)
+    except Exception:
+        existing = None
     with _db_lock:
         conn = _get_conn()
         try:
             c = conn.cursor()
-            existing = get_user(user_id)
             if existing:
                 username = username if username else (existing[1] or "")
                 first_name = first_name if first_name else (existing[2] or "")
@@ -10203,7 +10257,6 @@ def send_welcome(message):
     try:
         user_id = message.from_user.id
         chat_id = message.chat.id
-        # Fixed: maintenance check for /start
         if get_setting('maintenance') == '1' and not is_admin(user_id):
             bot.send_message(chat_id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             return
@@ -10212,21 +10265,38 @@ def send_welcome(message):
                 ref = int(message.text.split('ref_')[1].split()[0])
                 if ref != user_id:
                     process_referral(ref, user_id)
-                    bot.send_message(chat_id, f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.", parse_mode="HTML")
-            except:
+                    bot.send_message(
+                        chat_id,
+                        f"{pe('fire', '🎉')} You were referred! They earn ${get_referral_reward():.2f} after you receive {get_referral_threshold()} OTPs.",
+                        parse_mode="HTML",
+                    )
+            except Exception:
                 pass
-        log_user_activity(user_id, "start", "Started bot")
-        add_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
-        save_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
-        if not force_sub_check(user_id):
-            show_force_join(chat_id)
-            return
+        try:
+            log_user_activity(user_id, "start", "Started bot")
+        except Exception as le:
+            logger.warning(f"log_user_activity: {le}")
+        try:
+            add_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
+            save_user(user_id, username=(message.from_user.username or ""), first_name=(message.from_user.first_name or ""))
+        except Exception as ue:
+            logger.error(f"start user save failed: {ue}", exc_info=True)
+        try:
+            if not force_sub_check(user_id):
+                show_force_join(chat_id)
+                return
+        except Exception as fe:
+            logger.warning(f"force_sub_check failed (allowing through): {fe}")
         show_main_menu(chat_id, user_id, message.from_user.first_name)
     except Exception as e:
-        logger.error(f"Error in start handler: {e}")
+        logger.error(f"Error in start handler: {e}", exc_info=True)
         try:
-            bot.send_message(message.chat.id, "❌ An error occurred. Please try again later.", parse_mode="HTML")
-        except:
+            bot.send_message(
+                message.chat.id,
+                "❌ Something went wrong starting the bot.\nTry /start again in a few seconds.",
+                parse_mode="HTML",
+            )
+        except Exception:
             pass
 
 _PENDING_JOIN_ALERT = {"info": None}
@@ -10264,23 +10334,47 @@ def add_user(user_id, username="", first_name=""):
 
 def show_main_menu(chat_id, user_id, first_name):
     if is_banned(user_id):
-        bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
+        try:
+            bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
+        except Exception:
+            pass
         return
-    watermark = get_setting('watermark') or "MATRIXX PREMIUM"
-    # Names are user-controlled: an unescaped & or < makes Telegram reject the
-    # whole message ("can't parse entities"), which locked those users out.
+    watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
     safe_name = html_mod.escape(str(first_name or "there"))
     text = (
-        f"{pe('fire', '\U0001F525')} <b>MATRIXX PREMIUM</b>\n"
-        f"{pe('wave', '\U0001F44B')} Hey, <a href='tg://user?id={user_id}'>{safe_name}</a>!\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"{pe('phone', '\U0001F4F1')} Get Number \u00b7 {pe('stats', '\U0001F4CA')} Traffic \u00b7 {pe('top', '\U0001F451')} Leaderboard\n"
-        f"{pe('dollar', '\U0001F4B0')} Balance \u00b7 {pe('card', '\U0001F4B3')} Withdraw \u00b7 {pe('headphones', '\U0001F3A7')} Support\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"{pe('record', '\U0001F518')} <b>{watermark}</b>"
+        f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
+        f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
+        f"{pe('dollar', '💰')} Balance · {pe('card', '💳')} Withdraw · {pe('headphones', '🎧')} Support\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{pe('record', '🔘')} <b>{watermark}</b>"
     )
     markup = get_main_menu(user_id)
-    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    # Layered send: rich HTML+keyboard → plain keyboard → text only
+    try:
+        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+        return
+    except Exception as e1:
+        logger.warning(f"show_main_menu rich failed: {e1}")
+    try:
+        plain_kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+        plain_kb.add("GET NUMBER", "TRAFFIC")
+        plain_kb.add("2FA ONLINE", "LEADERBOARD")
+        plain_kb.add("STOCK INFO", "SUPPORT")
+        plain_kb.add("TEMP EMAIL", "REFERRALS")
+        plain_kb.add("WITHDRAW")
+        if is_admin(user_id):
+            plain_kb.add("ADMIN PANEL")
+        bot.send_message(chat_id, "MATRIXX PREMIUM\nHey! Use the menu below.", reply_markup=plain_kb)
+        return
+    except Exception as e2:
+        logger.warning(f"show_main_menu plain failed: {e2}")
+    try:
+        bot.send_message(chat_id, "MATRIXX PREMIUM — send /start again if the menu is missing.")
+    except Exception as e3:
+        logger.error(f"show_main_menu total failure: {e3}")
+
 
 def menu_match(label):
     # Fixed: added maintenance check + admin bypass to all menu handlers
@@ -10300,19 +10394,33 @@ def menu_match(label):
     return _match
 
 def get_main_menu(user_id):
+    """Reply keyboard. Prefer plain labels so older clients never 400 on style/icon."""
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    markup.add(rbtn("GET NUMBER", style="primary", icon="phone"),
-               rbtn("TRAFFIC", style="success", icon="stats"))
-    markup.add(rbtn("2FA ONLINE", style="danger", icon="lock"),
-               rbtn("LEADERBOARD", style="primary", icon="top"))
-    markup.add(rbtn("STOCK INFO", style="success", icon="chart_up"),
-               rbtn("SUPPORT", style="primary", icon="headphones"))
-    markup.add(rbtn("TEMP EMAIL", style="success", icon="mail"),
-               rbtn("REFERRALS", style="primary", icon="people"))
-    markup.add(rbtn("WITHDRAW", style="danger", icon="card"))
-    if is_admin(user_id):
-        markup.add(rbtn("ADMIN PANEL", style="danger", icon="settings"))
-    return markup
+    try:
+        markup.add(rbtn("GET NUMBER", style="primary", icon="phone"),
+                   rbtn("TRAFFIC", style="success", icon="stats"))
+        markup.add(rbtn("2FA ONLINE", style="danger", icon="lock"),
+                   rbtn("LEADERBOARD", style="primary", icon="top"))
+        markup.add(rbtn("STOCK INFO", style="success", icon="chart_up"),
+                   rbtn("SUPPORT", style="primary", icon="headphones"))
+        markup.add(rbtn("TEMP EMAIL", style="success", icon="mail"),
+                   rbtn("REFERRALS", style="primary", icon="people"))
+        markup.add(rbtn("WITHDRAW", style="danger", icon="card"))
+        if is_admin(user_id):
+            markup.add(rbtn("ADMIN PANEL", style="danger", icon="settings"))
+        return markup
+    except Exception as e:
+        logger.warning(f"get_main_menu styled failed: {e}")
+        plain = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+        plain.add("GET NUMBER", "TRAFFIC")
+        plain.add("2FA ONLINE", "LEADERBOARD")
+        plain.add("STOCK INFO", "SUPPORT")
+        plain.add("TEMP EMAIL", "REFERRALS")
+        plain.add("WITHDRAW")
+        if is_admin(user_id):
+            plain.add("ADMIN PANEL")
+        return plain
+
 
 def show_force_join(chat_id):
     text = f"━━━━━━━━━━━━━━━\n《 {pe('warning_yellow', '⚠️')} <b>ACCESS DENIED</b> 》\n━━━━━━━━━━━━━━━\n{pe('announcement', '📢')} <b>JOIN OUR CHANNELS TO USE THIS BOT</b>\n\n<b>CLICK JOINED AFTER JOINING</b>"
