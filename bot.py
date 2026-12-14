@@ -6839,8 +6839,11 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
 
     # Credit (combo price vs global rate, per Credit Mode) and read the new
     # balance back, so the card below always shows the money that just landed.
-    per_otp, new_balance = credit_otp_for_user(
-        user_id, number, service=service, otp=otp, service_hint=service_hint)
+    if user_id and str(otp or '').strip().upper() not in _NO_CODE_VALUES:
+        per_otp, new_balance = credit_otp_for_user(
+            user_id, number, service=service, otp=otp, service_hint=service_hint)
+    else:
+        per_otp, new_balance = None, None
 
     if user_id:
         try:
@@ -7444,7 +7447,7 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         line_parts.append(html_mod.escape(str(svc)))
     text = ' '.join(p for p in line_parts if p)
 
-    money_on = not for_group
+    money_on = not for_group and has_code
     if money_on and (price is None or balance is None):
         live_price, live_balance = _card_money(number, app_hint=app_hint or svc,
                                                user_id=user_id)
@@ -7466,6 +7469,9 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
             fb_parts.append("BAL: " + format(float(balance), '.4f'))
         except (TypeError, ValueError):
             pass
+    fallback_message = '' if has_code else str(sms_text or '').strip()
+    if fallback_message:
+        fb_parts.append("MESSAGE: " + fallback_message)
     fallback = "\n".join(p for p in fb_parts if p)
 
     markup = types.InlineKeyboardMarkup()
@@ -7506,13 +7512,21 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
 
     # Single green copy button — Group: Service | OTP ; DM: ISO | Header.
     # The service label intentionally has no link emoji.
-    if has_code:
+    copy_payload = otp_plain if has_code else fallback_message
+    if copy_payload:
+        copy_preview = re.sub(r'\s+', ' ', copy_payload).strip()
         if for_group:
-            copy_label = (str(svc or 'OTP')[:28] + " | " + otp_plain)[:64]
+            copy_label = f"{str(svc or 'OTP')[:28]} | {copy_preview}"
         else:
-            copy_label = (iso_v + " | " + header)[:64]
-        markup.row(card_button(copy_label, style="success", icon="fire",
-                               copy_text_str=otp_plain))
+            copy_label = (iso_v + " | " + (header if has_code else copy_preview))
+        if len(copy_label) > 64:
+            copy_label = copy_label[:63].rstrip() + '…'
+        if len(copy_payload) <= 256:
+            markup.row(card_button(copy_label, style="success", icon="fire",
+                                   copy_text_str=copy_payload))
+        else:
+            markup.row(card_button(copy_label, style="success", icon="fire",
+                                   callback_data=_copy_cb(copy_payload)))
 
     if money_on:
         money_cells = []
@@ -7689,6 +7703,18 @@ def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
             attempts.append(no_copy)
     last_err = ""
     for mk in attempts:
+        if mk and markup and mk is not markup:
+            for row_index, row in enumerate(markup.get("inline_keyboard") or []):
+                if row_index >= len(mk.get("inline_keyboard") or []):
+                    continue
+                fallback_row = mk["inline_keyboard"][row_index]
+                for button_index, button in enumerate(row):
+                    if button_index >= len(fallback_row) or "copy_text" not in button:
+                        continue
+                    payload_text = str((button.get("copy_text") or {}).get("text") or otp or "")
+                    callback = (f"copy_{payload_text}" if len(payload_text.encode()) <= 59
+                                else _copy_cb(payload_text))
+                    fallback_row[button_index]["callback_data"] = callback
         payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
         if mk:
             payload["reply_markup"] = json.dumps(mk)
@@ -8007,7 +8033,7 @@ class ChoiceSMSForwarder:
             'service': sanitize_service_label(service, sms_val, phone),
             'phone': phone,
             'country': country,
-            'full_text': sms_val[:500],
+            'full_text': sms_val,
             'service_hint': raw_cli,
             'timestamp': ts,
         }
@@ -8258,11 +8284,14 @@ class ChoiceSMSForwarder:
                                 try:
                                     # Credit first so the balance on the card is
                                     # the one this OTP produced.
-                                    per_otp, new_balance = credit_otp_for_user(
-                                        matched_user, phone_digits, service=_svc,
-                                        otp=otp_plain,
-                                        service_hint=sms.get('service_hint'),
-                                        sms_text=sms.get('full_text'))
+                                    if otp_plain.strip().upper() not in _NO_CODE_VALUES:
+                                        per_otp, new_balance = credit_otp_for_user(
+                                            matched_user, phone_digits, service=_svc,
+                                            otp=otp_plain,
+                                            service_hint=sms.get('service_hint'),
+                                            sms_text=sms.get('full_text'))
+                                    else:
+                                        per_otp, new_balance = None, None
                                     send_otp_card_dm(
                                         matched_user, sms.get('phone'), otp_plain,
                                         _svc, iso,
@@ -9203,7 +9232,7 @@ class SMSPanelForwarder:
                 continue  # junk row, no real phone number
             otp = self._dreamsms_otp(sms_val)
             if not otp or otp == "N/A":
-                continue
+                otp = ""
             phone = number_val if number_val not in ("None", "null", "") else "N/A"
             service = cli_val.strip() if cli_val and cli_val not in ("None", "null", "") else "Unknown"
             raw_cli = service if service != "Unknown" else ""
@@ -9238,7 +9267,7 @@ class SMSPanelForwarder:
                 'service': sanitize_service_label(service, sms_val, phone),
                 'phone': phone,
                 'country': country,
-                'full_text': sms_val[:500],
+                'full_text': sms_val,
                 'service_hint': raw_cli,
                 'timestamp': ts if ts else date_val,
             })
@@ -9494,7 +9523,7 @@ class SMSPanelForwarder:
             if re.fullmatch(r'\d{4,8}', bare):
                 otp = bare
         if not otp or otp == "N/A":
-            return None
+            otp = ""
         if not phone or sum(ch.isdigit() for ch in phone) < 7:
             m = re.search(r'\+?\d{7,15}', body)
             phone = m.group(0) if m else "N/A"
@@ -9517,7 +9546,7 @@ class SMSPanelForwarder:
             'service': sanitize_service_label(service, body, phone),
             'phone': phone,
             'country': country,
-            'full_text': body[:500],
+            'full_text': body,
             'service_hint': raw_cli,
             'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -9909,7 +9938,7 @@ class SMSPanelForwarder:
             'service': sanitize_service_label(service, sms_val, phone),
             'phone': phone,
             'country': country,
-            'full_text': sms_val[:500],
+            'full_text': sms_val,
             'service_hint': raw_cli,
             'timestamp': ts,
         }
@@ -10108,11 +10137,14 @@ class SMSPanelForwarder:
                         matched_user = get_user_by_number(phone_digits)
                         if matched_user:
                             try:
-                                per_otp, new_balance = credit_otp_for_user(
-                                    matched_user, phone_digits, service=_svc,
-                                    otp=otp_plain,
-                                    service_hint=sms.get('service_hint'),
-                                    sms_text=sms.get('full_text'))
+                                if otp_plain.strip().upper() not in _NO_CODE_VALUES:
+                                    per_otp, new_balance = credit_otp_for_user(
+                                        matched_user, phone_digits, service=_svc,
+                                        otp=otp_plain,
+                                        service_hint=sms.get('service_hint'),
+                                        sms_text=sms.get('full_text'))
+                                else:
+                                    per_otp, new_balance = None, None
                                 send_otp_card_dm(
                                     matched_user, sms.get('phone'), otp_plain,
                                     _svc, iso,
@@ -13901,7 +13933,13 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         otp_text = _copy_text_store.get(data[5:], data[5:])  # lookup store, legacy fallback
         try:
             bot.answer_callback_query(call.id, f"Copied: {otp_text[:60]}", show_alert=True)
-            bot.send_message(call.from_user.id, f"<code>{otp_text}</code>", parse_mode="HTML")
+            if len(otp_text) <= 1000:
+                bot.send_message(call.from_user.id,
+                                 f"<code>{html_mod.escape(otp_text)}</code>",
+                                 parse_mode="HTML")
+            else:
+                for start in range(0, len(otp_text), 4000):
+                    bot.send_message(call.from_user.id, otp_text[start:start + 4000])
         except:
             bot.answer_callback_query(call.id, f"Text: {otp_text[:40]}", show_alert=True)
         return

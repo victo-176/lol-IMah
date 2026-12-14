@@ -79,7 +79,8 @@ records = [
     {"id": 6, "number": "+2348099449500", "message": "hello welcome, no code"},
 ]
 parsed = fw._dreamsms_parse(records)
-check("6 valid records parsed", len(parsed) == 6, f"got {len(parsed)}")
+check("records with a message are retained, including no-code rows",
+      len(parsed) == 7, f"got {len(parsed)}")
 p0 = parsed[0] if len(parsed) > 0 else {}
 check("alphanumeric OTP extracted (ekxbr)", p0.get("otp") == "ekxbr", str(p0.get("otp")))
 check("mid-sentence alphanumeric OTP (63xc3c)", len(parsed) > 1 and parsed[1].get("otp") == "63xc3c", str(parsed[1].get("otp") if len(parsed) > 1 else None))
@@ -97,6 +98,10 @@ if len(parsed) > 4:
     check("dashed OTP joined", parsed[4].get("otp") == "451025", str(parsed[4].get("otp")))
 if len(parsed) > 5:
     check("password-style code extracted", parsed[5].get("otp") == "psphebs2", str(parsed[5].get("otp")))
+if len(parsed) > 6:
+    check("message without OTP is retained",
+          parsed[6].get("otp") == "" and parsed[6].get("full_text") == "hello welcome, no code",
+          str(parsed[6]))
 
 # ---- 4. Country fallback from phone prefix ----
 rec_ng = [{"number": "2348099449578", "message": "code 111222", "cli": "X"}]

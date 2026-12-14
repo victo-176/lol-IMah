@@ -160,6 +160,48 @@ check("DM fallback balance shows four decimal places",
       "BAL: 38.7710" in dm_fallback,
       dm_fallback)
 
+# --- no-code panel message uses a premium copy button -------------------------
+no_code_message = "Your account request is being reviewed. Please wait for an update."
+no_code_text, no_code_kb = bot.build_group_otp_card(
+    "+263771238206", "", "Unknown", "ZW", sms_text=no_code_message,
+    number_link="https://t.me/num", channel_link="https://t.me/ch")
+no_code_button = no_code_kb["inline_keyboard"][0][0]
+check("no-code message gets a green premium copy button",
+      no_code_button.get("style") == "success"
+      and no_code_button.get("icon_custom_emoji_id") == bot.premium_icon("fire")
+      and no_code_button.get("copy_text", {}).get("text") == no_code_message,
+      str(no_code_button))
+check("no-code message is visible in the button label",
+      no_code_button["text"].startswith("UNKNOWN | Your account request")
+      and no_code_button["text"].endswith("…"),
+      no_code_button["text"])
+check("no-code card still has premium phone mask",
+      "🔴🔴🔴🔴" in re.sub(r"<[^>]+>", "", no_code_text), no_code_text)
+
+no_code_dm_text, no_code_dm_kb = bot.build_otp_card(
+    "+263771238206", "", "Unknown", "ZW", sms_text=no_code_message)
+no_code_dm_button = no_code_dm_kb["inline_keyboard"][0][0]
+check("no-code DM copy button copies full message",
+      no_code_dm_button.get("copy_text", {}).get("text") == no_code_message
+      and no_code_dm_button.get("style") == "success",
+      str(no_code_dm_button))
+check("no-code DM does not show unearned OTP credit",
+      not any("Added" in b["text"] or "Bal " in b["text"]
+              for row in no_code_dm_kb["inline_keyboard"] for b in row),
+      str(no_code_dm_kb))
+
+calls.clear()
+bot.requests.post = reject_copy
+ok, rate, _mid = bot.post_otp_group(
+    "-1001", no_code_text, no_code_kb, "", tag="NO-CODE")
+fallback_markup = json.loads(calls[1][1]["reply_markup"])
+fallback_copy = fallback_markup["inline_keyboard"][0][0]
+copy_key = fallback_copy.get("callback_data", "")
+check("long no-code copy fallback retains the full SMS",
+      ok and copy_key.startswith("copy_")
+      and bot._copy_text_store.get(copy_key[5:]) == no_code_message,
+      str(fallback_copy))
+
 print()
 print("ALL PASSED" if not fails else "FAILURES: " + ", ".join(fails))
 sys.exit(1 if fails else 0)
