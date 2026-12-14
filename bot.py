@@ -2197,6 +2197,28 @@ def get_app_for_folder_number(number, folder_name):
     return found
 
 
+def is_stock_folder_name(name):
+    """Whether a label is a stock folder, rather than an OTP service name."""
+    folder = str(name or '').strip()
+    if not folder:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM stock_folders WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) "
+                "UNION ALL "
+                "SELECT 1 FROM combos WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?)) "
+                "LIMIT 1",
+                (folder, folder)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.debug(f"is_stock_folder_name error: {e}")
+        return False
+
+
 def get_app_for_number(number):
     """Look up which app a phone number is assigned to from combos.
 
@@ -7236,6 +7258,17 @@ def _clean_raw_label(raw, number=None):
     return '' if is_junk_app_label(label) else label
 
 
+def _numeric_sender_label(raw, number=None):
+    """Keep a numeric panel sender/CLI, but never mistake the recipient for it."""
+    value = str(raw or '').strip()
+    digits = re.sub(r'\D', '', value)
+    if not (5 <= len(digits) <= 15) or not re.fullmatch(r'\+?[\d\s().-]+', value):
+        return ''
+    if digits == re.sub(r'\D', '', str(number or '')):
+        return ''
+    return ('+' if value.startswith('+') else '') + digits
+
+
 def _pretty_label(label):
     """'whatsapp' / 'WHATSAPP' -> 'WhatsApp'; unknown brands keep their casing."""
     label = re.sub(r'\s+', ' ', str(label or '')).strip(' -_|·:.,#')
@@ -7271,6 +7304,9 @@ def normalize_app_label(raw=None, sms_text=None, number=None, extra_hints=None,
         return _pretty_label(override)
 
     for candidate in (raw, service_hint):
+        numeric_sender = _numeric_sender_label(candidate, number)
+        if numeric_sender:
+            return numeric_sender
         label = _clean_raw_label(candidate, number)
         if label:
             if use_stock and number:
@@ -7281,6 +7317,8 @@ def normalize_app_label(raw=None, sms_text=None, number=None, extra_hints=None,
                 stock_app = _clean_raw_label(stock_app, number)
                 if stock_app:
                     return _pretty_label(stock_app)
+                if is_stock_folder_name(label):
+                    continue
             return _pretty_label(label)
 
     detected = ''

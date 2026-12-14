@@ -30,6 +30,23 @@ label = bot.normalize_app_label("All In One", number="+2348012345678")
 if label != expected_app:
     raise SystemExit(f"folder label not replaced with shortened app name: {label!r}")
 
+numeric_sender = bot.normalize_app_label(
+    "Unknown", number="+591612345678", service_hint="14154981865"
+)
+if numeric_sender != "14154981865":
+    raise SystemExit(f"numeric sender ID was not preserved: {numeric_sender!r}")
+
+folder_without_matching_number = bot.normalize_app_label(
+    "All In One",
+    sms_text="WhatsApp verification code: 123456",
+    number="+591612345678",
+)
+if folder_without_matching_number != "WhatsApp":
+    raise SystemExit(
+        "stock folder name was shown instead of the service from the SMS: "
+        f"{folder_without_matching_number!r}"
+    )
+
 dm_text, _ = bot.build_otp_card(
     "+2348012345678", "123456", "All In One", "NG", price=0.1, balance=5.0
 )
@@ -49,5 +66,6 @@ if len(copy_label) > 64 or not copy_label.endswith(" | 123456"):
     raise SystemExit(f"long app name was not shortened safely: {copy_label!r}")
 
 print("PASS: folder labels resolve to shortened stock app names")
+print("PASS: numeric sender IDs are preserved and folder names are not shown as services")
 print("PASS: bot DM and shared group number masks use premium red dots")
 print("PASS: long group app names are shortened within Telegram button limits")
