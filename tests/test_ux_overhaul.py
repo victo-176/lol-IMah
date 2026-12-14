@@ -72,7 +72,10 @@ def test_broadcast_media():
     for ct in ("send_photo", "send_video", "send_voice", "send_audio",
                "send_document", "send_sticker", "send_animation", "send_video_note"):
         assert ct in src, f"broadcast missing {ct}"
-    assert "'animation', 'media_group'])" in src
+    handler = src.split("def broadcast_handler", 1)[0].rsplit("@bot.message_handler", 1)[1]
+    for ct in ("text", "photo", "video", "video_note", "voice", "audio",
+               "document", "sticker", "animation"):
+        assert f"'{ct}'" in handler, f"broadcast handler does not accept {ct}"
     print("  PASS: broadcast_media")
 
 
@@ -85,20 +88,21 @@ def test_traffic_rates():
     print("  PASS: traffic_rates")
 
 
-def test_csv_combo():
+def test_stock_upload_format():
     src = read_bot()
-    assert "endswith('.csv')" in src
-    assert "import csv as _csv" in src
-    assert "num_col" in src  # header detection
-    print("  PASS: csv_combo")
+    uploader = src.split("def up_file_upload_handler", 1)[1].split("# Media senders:", 1)[0]
+    assert "fname.lower().endswith(\".txt\")" in uploader
+    assert "parse_txt_numbers(text)" in uploader
+    assert ".csv, .xlsx, images and audio are not accepted." in uploader
+    print("  PASS: stock_upload_format")
 
 
 def test_leaderboard_otp():
     src = read_bot()
-    # Leaderboard now queries otp_counts
-    lb = src.split("def show_leaderboard")[1][:2500]
-    assert "otp_counts" in lb
+    lb = src.split("def get_leaderboard_stats", 1)[1].split("def _lb_keyboard", 1)[0]
+    assert "FROM otp_logs" in lb
     assert "ORDER BY cnt DESC" in lb
+    assert "FROM otp_counts" in lb  # legacy fallback for all-time totals
     print("  PASS: leaderboard_otp")
 
 
@@ -128,7 +132,7 @@ if __name__ == "__main__":
     tests = [
         test_withdrawal_buttons, test_user_display, test_editable_settings,
         test_rate_limiting, test_broadcast_media, test_traffic_rates,
-        test_csv_combo, test_leaderboard_otp, test_panels_default_group,
+        test_stock_upload_format, test_leaderboard_otp, test_panels_default_group,
         test_ivasms_relogin, test_compile,
     ]
     passed = failed = 0

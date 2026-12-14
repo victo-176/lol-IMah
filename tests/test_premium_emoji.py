@@ -82,7 +82,7 @@ def main():
         print(f"{'PASS' if cond else 'FAIL'}: {name} {extra}")
 
     print("=== map integrity ===")
-    check("named map loaded", len(named) == 22, f"({len(named)})")
+    check("named map loaded", len(named) == 23, f"({len(named)})")
     check("global map loaded", len(global_map) == 79, f"({len(global_map)})")
     check("body map non-empty", len(body_ids) > 0, f"({len(body_ids)})")
 

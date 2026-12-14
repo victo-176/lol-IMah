@@ -4,6 +4,7 @@
 Run:  python3 tests/test_konekta_forwarder.py
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -141,13 +142,14 @@ check("delivered", ok is True)
 check("one send call", len(sent_calls) == 1, str(len(sent_calls)))
 chat_id, body, kb = sent_calls[0]
 check("sent to the group", chat_id == -1004435037471, str(chat_id))
-check("body has watermark number", "+2347●○●○6087" in body, body)
+check("body has premium fire mask", "🔥🔥🔥🔥" in re.sub(r"<[^>]+>", "", body), body)
 check("body has #ISO tag", "#NG" in body, body)
 check("raw phone number is masked out", "2347020296087" not in body, body)
 check("body premiumizes to <tg-emoji>", "<tg-emoji" in premiumize(body))
 rows_k = kb["inline_keyboard"]
 copy_btn = rows_k[0][0]
-check("copy label carries the REAL otp", copy_btn["text"] == "⧉ WhatsApp | 734622",
+check("copy label carries the REAL otp without link icon",
+      copy_btn["text"] == "WhatsApp | 734622" and "🔗" not in copy_btn["text"],
       copy_btn["text"])
 check("copy_text holds the otp", copy_btn.get("copy_text", {}).get("text")
       == "734622", str(copy_btn.get("copy_text")))
@@ -191,7 +193,7 @@ print("\n=== dedupe / delivery semantics ===")
 sent_keys = []
 real_seen, real_send_otp = kf._seen, kf.send_otp
 kf._seen = set()
-kf.send_otp = lambda sms: sent_keys.append(sms["otp"]) or True
+kf.send_otp = lambda sms, delivery_state=None: sent_keys.append(sms["otp"]) or True
 try:
     # The panel's current records must reach the group immediately (this
     # is what "didn't drop in otp grp" was about) — no startup skip.
@@ -217,7 +219,7 @@ kf._seen = set()
 calls = {"n": 0}
 
 
-def fail_once(sms):
+def fail_once(sms, delivery_state=None):
     calls["n"] += 1
     return calls["n"] > 1
 
@@ -231,6 +233,30 @@ finally:
     kf._seen = real_seen
 check("failed row stays unseen and is retried", retry_sent == 1,
       f"calls={calls['n']} retry_sent={retry_sent}")
+
+print("\n=== successful destinations are not resent after a partial failure ===")
+real_groups, real_forward = kf.OTP_GROUPS, kf.FORWARD_USER
+real_tg_send, real_forward_main = kf._tg_send, kf.forward_to_main_bot
+real_delivery_state, real_seen = kf._delivery_state, kf._seen
+group_attempts, main_attempts = [], []
+main_results = iter((False, True))
+kf.OTP_GROUPS = [-1001]
+kf.FORWARD_USER = "424242"
+kf._delivery_state = {}
+kf._seen = set()
+kf._tg_send = lambda chat, text, markup=None: group_attempts.append(chat) or True
+kf.forward_to_main_bot = lambda text, otp: main_attempts.append(otp) or next(main_results)
+try:
+    partial_row = [dict(rows[0], otp="888222", timestamp="partial-delivery")]
+    first_result = kf.handle_rows(partial_row)
+    retry_result = kf.handle_rows(partial_row)
+finally:
+    kf.OTP_GROUPS, kf.FORWARD_USER = real_groups, real_forward
+    kf._tg_send, kf.forward_to_main_bot = real_tg_send, real_forward_main
+    kf._delivery_state, kf._seen = real_delivery_state, real_seen
+check("failed owner DM is retried", first_result == 0 and retry_result == 1
+      and main_attempts == ["888222", "888222"], str(main_attempts))
+check("successful group is not resent", group_attempts == [-1001], str(group_attempts))
 
 print("\n=== state isolation from the temp numbers forwarder ===")
 import temp_numbers_api_forwarder as tf  # noqa: E402

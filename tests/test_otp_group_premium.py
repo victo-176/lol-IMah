@@ -149,8 +149,9 @@ def main():
         fails.append(f"builder text misses #ZW or still has a language tag: {text!r}")
     if "<tg-emoji" not in text:
         fails.append(f"builder text has no premium emoji: {text!r}")
-    if "+2637●○●○8206" not in text:
-        fails.append(f"builder text misses the watermark number: {text!r}")
+    fire_mask = premium_emoji.pe("fire", "🔥") * 4
+    if "+2637" + fire_mask + "8206" not in text:
+        fails.append(f"builder text misses the premium fire mask: {text!r}")
     if "PayPal" in text or "app" in text.lower():
         fails.append(f"service/app name should not appear in the group body: {text!r}")
     if not re.search(r'<tg-emoji emoji-id="\d+">🔥</tg-emoji>', text):
@@ -173,8 +174,8 @@ def main():
         fails.append(f"copy button is not green (style=success): {copy_btn}")
     if copy_btn.get("icon_custom_emoji_id") != premium_emoji.premium_icon("fire"):
         fails.append(f"copy button icon is not the premium fire id: {copy_btn}")
-    if "🔗 PayPal | 030061" not in copy_btn["text"]:
-        fails.append(f"copy button misses link icon before service: {copy_btn['text']!r}")
+    if copy_btn["text"] != "PayPal | 030061" or "🔗" in copy_btn["text"]:
+        fails.append(f"copy button label should omit the link icon: {copy_btn['text']!r}")
     if (row2[0].get("url") != "https://t.me/num"
             or row2[1].get("url") != "https://t.me/ch"):
         fails.append(f"NUMBER/CHANNEL urls wrong: {row2}")

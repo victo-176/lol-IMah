@@ -248,18 +248,42 @@ def debit_user_balance(user_id, amount, reason="debit", note=None):
         finally:
             conn.close()
 
+def _apply_balance_credit(conn, user_id, amount, reason, number, service, otp,
+                          *, require_ledger=False):
+    c = conn.cursor()
+    try:
+        c.execute("INSERT OR IGNORE INTO users "
+                  "(user_id, username, first_name, last_name, balance) "
+                  "VALUES (?, '', '', '', 0)", (user_id,))
+    except Exception as row_err:
+        logger.warning(f"user row ensure failed for {user_id}: {row_err}")
+    c.execute("UPDATE users SET balance = ROUND(COALESCE(balance, 0) + ?, 6) "
+              "WHERE user_id = ?", (amount, user_id))
+    if c.rowcount == 0:
+        logger.error(f"credit hit 0 rows for user {user_id} - retrying insert")
+        c.execute("INSERT INTO users (user_id, username, first_name, last_name, balance) "
+                  "VALUES (?, '', '', '', ?)", (user_id, amount))
+    row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
+                    (user_id,)).fetchone()
+    new_bal = float(row[0]) if row else amount
+    try:
+        c.execute(
+            "INSERT INTO balance_ledger "
+            "(user_id, amount, balance_after, reason, number, service, otp, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, amount, new_bal, reason, str(number) if number else None,
+             str(service) if service else None, str(otp) if otp else None,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    except Exception as ledger_err:
+        if require_ledger:
+            raise
+        logger.warning(f"balance ledger write failed: {ledger_err}")
+    return new_bal
+
+
 def credit_user_balance(user_id, amount, reason="otp", number=None,
                         service=None, otp=None):
-    """Atomically add `amount` to a user's balance and log it to the ledger.
-
-    This replaces a read-add-write sequence. That pattern silently lost money:
-    two OTPs landing at the same moment both read the same starting balance,
-    both added their price, and the second write erased the first credit. It
-    also read balance as `user[10]`, which breaks the moment the users table
-    gains or reorders a column. A single UPDATE ... SET balance = balance + ?
-    lets SQLite do the arithmetic under its own lock, so concurrent credits
-    always accumulate, and the balance is read back by name afterwards.
-    """
+    """Atomically add `amount` to a user's balance and log it to the ledger."""
     try:
         amount = float(amount or 0)
     except (TypeError, ValueError):
@@ -279,39 +303,14 @@ def credit_user_balance(user_id, amount, reason="otp", number=None,
     with _db_lock:
         conn = _get_conn()
         try:
-            c = conn.cursor()
-            # The rows for a number can arrive before the user ever pressed
-            # /start (or the users row was wiped). UPDATE then hit 0 rows with
-            # no error and the credit evaporated, so make sure the row exists.
-            try:
-                c.execute("INSERT OR IGNORE INTO users "
-                          "(user_id, username, first_name, last_name, balance) "
-                          "VALUES (?, '', '', '', 0)", (user_id,))
-            except Exception as row_err:
-                logger.warning(f"user row ensure failed for {user_id}: {row_err}")
-            c.execute("UPDATE users SET balance = ROUND(COALESCE(balance, 0) + ?, 6) "
-                      "WHERE user_id = ?", (amount, user_id))
-            if c.rowcount == 0:
-                logger.error(f"credit hit 0 rows for user {user_id} - retrying insert")
-                c.execute("INSERT INTO users (user_id, username, first_name, last_name, balance) "
-                          "VALUES (?, '', '', '', ?)", (user_id, amount))
+            conn.execute("BEGIN IMMEDIATE")
+            new_bal = _apply_balance_credit(
+                conn, user_id, amount, reason, number, service, otp)
             conn.commit()
-            row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
-                            (user_id,)).fetchone()
-            new_bal = float(row[0]) if row else amount
-            try:
-                c.execute(
-                    "INSERT INTO balance_ledger "
-                    "(user_id, amount, balance_after, reason, number, service, otp, timestamp) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, amount, new_bal, reason, str(number) if number else None,
-                     str(service) if service else None, str(otp) if otp else None,
-                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-                conn.commit()
-            except Exception as ledger_err:
-                # A ledger hiccup must never cost the user their credit.
-                logger.warning(f"balance ledger write failed: {ledger_err}")
             return new_bal
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -2333,29 +2332,35 @@ def resolve_otp_price(number, app_hint=None):
     return resolve_credit_price(number, app_hint=app_hint)
 
 
-def _credited_recently(user_id, otp, seconds=90):
-    """True if this exact code was already credited to this user just now.
+def _credited_recently(user_id, otp, seconds=90, number=None, conn=None):
+    """True if this code/number pair was credited to this user recently.
 
     Panels re-serve the same row when their own timestamp drifts between polls,
     which used to pay the same OTP twice. A duplicate must never double the
-    balance, but it must also never block a genuine new code.
+    balance, but an identical code from a different number is a separate OTP.
     """
     otp = str(otp or '').strip()
     if not otp:
         return False
+    owns_conn = conn is None
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM balance_ledger WHERE user_id=? AND otp=? AND reason='otp' "
-                "AND timestamp >= datetime('now', ?) LIMIT 1",
-                (user_id, otp, f'-{int(seconds)} seconds')).fetchone()
-            return row is not None
-        finally:
-            conn.close()
+        if owns_conn:
+            conn = sqlite3.connect(DB_PATH, timeout=30)
+        rows = conn.execute(
+            "SELECT number FROM balance_ledger WHERE user_id=? AND otp=? "
+            "AND reason='otp' AND timestamp >= datetime('now', ?)",
+            (user_id, otp, f'-{int(seconds)} seconds')).fetchall()
+        number_key = re.sub(r'\D', '', str(number or ''))
+        return any(re.sub(r'\D', '', str(row[0] or '')) == number_key
+                   for row in rows)
     except Exception as e:
+        if not owns_conn:
+            raise
         logger.debug(f"credit dedupe check failed: {e}")
         return False
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
 
 
 def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
@@ -2382,13 +2387,32 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
     if price <= 0:
         price = resolve_credit_price(number, app_hint=service)
 
-    if str(get_setting('credit_dedupe') or '1') != '0' and _credited_recently(user_id, otp):
-        logger.info(f"[CREDIT] duplicate OTP {otp} for user {user_id} - already paid")
-        return price, get_balance(user_id)
-
     try:
-        new_balance = credit_user_balance(user_id, price, reason="otp",
-                                          number=number, service=service, otp=otp)
+        dedupe_enabled = str(get_setting('credit_dedupe') or '1') != '0'
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if (dedupe_enabled and
+                        _credited_recently(user_id, otp, number=number, conn=conn)):
+                    conn.rollback()
+                    duplicate = True
+                    new_balance = None
+                else:
+                    new_balance = _apply_balance_credit(
+                        conn, user_id, round(price, 6), "otp", number,
+                        service, otp, require_ledger=True)
+                    conn.commit()
+                    duplicate = False
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        if duplicate:
+            logger.info(f"[CREDIT] duplicate OTP {otp} for user {user_id} "
+                        f"on {number} - already paid")
+            return price, get_balance(user_id)
         logger.info(f"[CREDIT] user {user_id} +{price} -> {new_balance} "
                     f"(app={service}, mode={get_credit_mode()})")
     except Exception as e:

@@ -187,7 +187,8 @@ def test_user_dm_in_bot():
 
     assert "get_user_by_number(phone_digits)" in src, "run() should match phone to user"
     assert "matched_user" in src, "run() should store matched user ID"
-    assert "send_html_safe(matched_user, dm_msg)" in src, "run() should DM the matched user via send_html_safe"
+    assert re.search(r"send_otp_card_dm\(\s*matched_user", src), \
+        "run() should DM the matched user with the OTP card"
 
     # Balance increment: +$0.006 per OTP
     assert "0.006" in src, "Balance increment of $0.006 per OTP"

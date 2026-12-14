@@ -19,8 +19,8 @@ Every NEW row (deduplicated, existing rows skipped on startup) is forwarded
 to the configured Telegram OTP group(s) in the shared reference format via
 premium_emoji.build_otp_group_message():
 
-    {premium flag} #{ISO} {app icon} +2347●○●○6087
-    [ green full-width: {app icon} ⧉ Service | <real OTP>  (copy_text) ]
+    {premium flag} #{ISO} {app icon} +2347🔥🔥🔥🔥6087
+    [ green full-width: {app icon} Service | <real OTP>  (copy_text) ]
     [ blue NUMBER ] [ blue CHANNEL ]
 
 The same message can also be delivered straight to the owner's chat when
@@ -272,30 +272,33 @@ def _tg_send(chat_id, text, reply_markup=None):
     return False
 
 
-def send_to_groups(text, reply_markup=None, otp=""):
-    """Send the OTP to every configured OTP group.
+def send_to_groups(text, reply_markup=None, otp="", delivered_groups=None):
+    """Send to groups not already delivered and record successful group IDs.
 
     If a group rejects the copy_text button, retry once with the same
     keyboard downgraded to a `copy_<otp>` callback so the OTP still lands.
     """
-    if not OTP_GROUPS:
+    groups = {str(gid): gid for gid in OTP_GROUPS}
+    if not groups:
         logger.warning(
             "No OTP groups configured for %s — nothing to forward to. "
             "Add them via bot admin > OTP Groups (or default_otp_group).",
             PANEL_NAME)
         return False
 
-    sent = 0
-    for gid in OTP_GROUPS:
+    delivered_groups = delivered_groups if delivered_groups is not None else set()
+    for group_id, gid in groups.items():
+        if group_id in delivered_groups:
+            continue
         ok = _tg_send(gid, text, reply_markup)
         if not ok and reply_markup:
             fallback = kb_without_copy(reply_markup, otp)
             if fallback != reply_markup:
                 ok = _tg_send(gid, text, fallback)
         if ok:
-            sent += 1
+            delivered_groups.add(group_id)
             logger.info("Group %s: sent", gid)
-    return sent > 0
+    return all(group_id in delivered_groups for group_id in groups)
 
 
 def forward_to_main_bot(text, otp_code):
@@ -316,8 +319,8 @@ def forward_to_main_bot(text, otp_code):
         return False
 
 
-def send_otp(sms):
-    """Format and deliver one OTP to the group(s) and the owner's chat."""
+def send_otp(sms, delivery_state=None):
+    """Deliver to every configured destination, retaining successful targets."""
     service = _clean_service(sms.get("service")) or PANEL_NAME
     phone = sms.get("number") or "N/A"
     otp = str(sms.get("otp") or "").strip()
@@ -334,14 +337,23 @@ def send_otp(sms):
         channel_link=get_setting("channel_link") or get_channel_link(),
     )
 
-    sent_groups = send_to_groups(msg, kb, otp)
-    sent_main = forward_to_main_bot(msg, otp)
-    return sent_groups or sent_main
+    if delivery_state is None:
+        delivery_state = {"groups": set(), "main": False}
+    delivery_state.setdefault("groups", set())
+    groups_complete = (
+        send_to_groups(msg, kb, otp, delivery_state["groups"])
+        if OTP_GROUPS else True
+    )
+    if FORWARD_USER and not delivery_state.get("main"):
+        delivery_state["main"] = forward_to_main_bot(msg, otp)
+    main_complete = not FORWARD_USER or bool(delivery_state.get("main"))
+    return bool(OTP_GROUPS or FORWARD_USER) and groups_complete and main_complete
 
 
 # =========================== MAIN LOOP ===========================
 
 _seen = set()
+_delivery_state = {}
 
 
 def _sms_key(sms):
@@ -368,9 +380,12 @@ def handle_rows(rows, first_run=False):
             continue
         if first_run:
             _seen.add(key)
+            _delivery_state.pop(key, None)
             continue
-        if send_otp(sms):
+        state = _delivery_state.setdefault(key, {"groups": set(), "main": False})
+        if send_otp(sms, state):
             _seen.add(key)
+            _delivery_state.pop(key, None)
             sent += 1
             logger.info("Sent OTP %s (total sent this run: %s)",
                         sms.get("otp"), sent)

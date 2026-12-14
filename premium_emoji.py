@@ -446,8 +446,8 @@ def otp_lang_tag(iso):
     return "#AR" if str(iso or "").strip().upper() in AR_LANG_ISO else "#EN"
 
 
-def otp_number_display(number, watermark="●○●○"):
-    """`+2637●○●○8206`: country prefix + watermark + last four digits.
+def otp_number_display(number, watermark=None):
+    """Country prefix + four premium fire emojis + the last four digits.
 
     Matches the reference group format; numbers too short to mask pass
     through unchanged.
@@ -455,22 +455,23 @@ def otp_number_display(number, watermark="●○●○"):
     n = str(number or "").strip()
     digits = re.sub(r"\D", "", n)
     if len(digits) < 10:
-        return n
+        return html.escape(n)
     dial = next((code for code in sorted(DIAL_TO_ISO, key=len, reverse=True)
                  if digits.startswith(code)), "")
     prefix_len = len(dial) + 1 if dial else 5
-    return "+" + digits[:prefix_len] + watermark + digits[-4:]
+    mask = pe("fire", "\U0001F525") * 4 if watermark is None else html.escape(str(watermark))
+    return "+" + digits[:prefix_len] + mask + digits[-4:]
 
 
 def build_otp_group_message(number, otp, service, iso=None, number_link="",
                             channel_link="", copy_mode="text",
-                            watermark="●○●○"):
+                            watermark=None):
     """Build the OTP group post: ``(text, reply_markup)``.
 
     Layout:
 
-        {flag} #ZW {fire} +2637●○●○8206
-        [ green full-width: {fire} {link} Service | <real OTP> ]
+        {flag} #ZW {fire} +2637🔥🔥🔥🔥8206
+        [ green full-width: {fire} Service | <real OTP> ]
         [ blue NUMBER ] [ blue CHANNEL ]
 
     The body is passed through premiumize() before returning, so every
@@ -491,7 +492,7 @@ def build_otp_group_message(number, otp, service, iso=None, number_link="",
                                svc.title() if svc.islower() else svc)
     otp_s = str(otp or "").strip()
     has_otp = bool(otp_s) and otp_s.upper() != "N/A"
-    num_disp = html.escape(otp_number_display(number, watermark))
+    num_disp = otp_number_display(number, watermark)
 
     # Line 1: premium flag, ISO code, premium fire, masked phone number.
     if iso:
@@ -506,10 +507,7 @@ def build_otp_group_message(number, otp, service, iso=None, number_link="",
     fire_id = premium_icon("fire")
     rows = []
     if has_otp:
-        link_markup = pe("link", "\U0001F517")
-        link_glyph = re.sub(r'^<tg-emoji emoji-id="\d+">(.*?)</tg-emoji>$',
-                            r'\1', link_markup)
-        copy_btn = {"text": f"{link_glyph} {svc} | {otp_s}", "style": "success"}
+        copy_btn = {"text": f"{svc} | {otp_s}", "style": "success"}
         if fire_id:
             copy_btn["icon_custom_emoji_id"] = fire_id
         if copy_mode == "callback":
@@ -560,7 +558,7 @@ def kb_without_copy(kb, otp=""):
 # The standalone forwarders (evs_forwarder.py) and the 41 panel scripts import
 # group_otp_body / group_otp_buttons / iso_from_flag from here. They delegate
 # to build_otp_group_message() so every sender gets the reference layout —
-# flag + #ISO + app icon + watermark number, the #AR/#EN tag line, a green
+# flag + #ISO + app icon + premium fire mask, a green
 # copy button carrying the panel's OWN service and the real OTP, and the blue
 # NUMBER / CHANNEL link buttons. The copy label is never hardcoded to "Switch".
 
@@ -603,7 +601,7 @@ def group_otp_body(flag, iso, phone, service):
 def group_otp_buttons(otp_code, bot_link=None, channel_link=None, service=None):
     """Reference keyboard rows for callers that build the body separately.
 
-    Row 1 is the green full-width copy button ``⧉ Service | <otp>`` (the
+    Row 1 is the green full-width copy button ``Service | <otp>`` (the
     panel-supplied service — never a hardcoded label — plus the real OTP),
     row 2 the blue NUMBER / CHANNEL links. Delegates to
     build_otp_group_message() so icons, styles and copy_text match the

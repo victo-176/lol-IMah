@@ -5,6 +5,7 @@ Run:  python3 tests/test_temp_api_forwarder.py
 """
 import json
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,7 +127,7 @@ check("delivered", ok is True)
 check("one send call", len(sent_calls) == 1, str(len(sent_calls)))
 chat_id, body, kb = sent_calls[0]
 check("sent to the group", chat_id == -100123, str(chat_id))
-check("body has watermark number", "+2347●○●○6087" in body, body)
+check("body has premium fire mask", "🔥🔥🔥🔥" in re.sub(r"<[^>]+>", "", body), body)
 check("body has #ISO tag", "#NG" in body, body)
 check("raw phone number is masked out", "2347020296087" not in body, body)
 premium_body = premiumize(body)
@@ -137,7 +138,8 @@ check("keyboard is the shared shape", isinstance(kb, dict)
 
 rows_k = kb["inline_keyboard"]
 copy_btn = rows_k[0][0]
-check("copy label carries the REAL otp", copy_btn["text"] == "⧉ WhatsApp | 734622",
+check("copy label carries the REAL otp without link icon",
+      copy_btn["text"] == "WhatsApp | 734622" and "🔗" not in copy_btn["text"],
       copy_btn["text"])
 check("copy button style success", copy_btn.get("style") == "success")
 check("copy_text holds the otp", copy_btn.get("copy_text", {}).get("text")
@@ -197,7 +199,7 @@ sent_keys = []
 real_seen = fwd._seen
 real_send_otp = fwd.send_otp
 fwd._seen = set()
-fwd.send_otp = lambda sms: sent_keys.append(sms["otp"]) or True
+fwd.send_otp = lambda sms, delivery_state=None: sent_keys.append(sms["otp"]) or True
 try:
     n_first = fwd.handle_rows(rows, first_run=True)
     after_first = list(sent_keys)
@@ -221,7 +223,7 @@ real_send_otp2 = fwd.send_otp
 calls = {"n": 0}
 
 
-def fail_once(sms):
+def fail_once(sms, delivery_state=None):
     calls["n"] += 1
     return calls["n"] > 1  # first attempt fails, second succeeds
 
@@ -235,6 +237,30 @@ finally:
     fwd._seen = real_seen
 check("failed row stays unseen and is retried", retry_sent == 1,
       f"calls={calls['n']} retry_sent={retry_sent}")
+
+print("\n=== successful destinations are not resent after a partial failure ===")
+real_groups, real_forward = fwd.OTP_GROUPS, fwd.FORWARD_USER
+real_tg_send, real_forward_main = fwd._tg_send, fwd.forward_to_main_bot
+real_delivery_state, real_seen = fwd._delivery_state, fwd._seen
+group_attempts, main_attempts = [], []
+main_results = iter((False, True))
+fwd.OTP_GROUPS = [-100123]
+fwd.FORWARD_USER = "424242"
+fwd._delivery_state = {}
+fwd._seen = set()
+fwd._tg_send = lambda chat, text, markup=None: group_attempts.append(chat) or True
+fwd.forward_to_main_bot = lambda text, otp: main_attempts.append(otp) or next(main_results)
+try:
+    partial_row = [dict(rows[0], otp="888222", timestamp="partial-delivery")]
+    first_result = fwd.handle_rows(partial_row)
+    retry_result = fwd.handle_rows(partial_row)
+finally:
+    fwd.OTP_GROUPS, fwd.FORWARD_USER = real_groups, real_forward
+    fwd._tg_send, fwd.forward_to_main_bot = real_tg_send, real_forward_main
+    fwd._delivery_state, fwd._seen = real_delivery_state, real_seen
+check("failed owner DM is retried", first_result == 0 and retry_result == 1
+      and main_attempts == ["888222", "888222"], str(main_attempts))
+check("successful group is not resent", group_attempts == [-100123], str(group_attempts))
 
 print("\n=== run() safety ===")
 real_env = os.environ.get("TEMP_API_FORWARDER")

@@ -170,6 +170,8 @@ check("signin derived from /login", cfg.get("signin_url") == "/signin", str(cfg.
 
 print("\n=== wizard: API panel (auto-detected style) ===")
 chat = 103
+real_api_get = botmod.requests.get
+botmod.requests.get = lambda *args, **kwargs: pytypes.SimpleNamespace(status_code=200)
 botmod.set_state(chat, "add_sms_panel_name")
 botmod.sms_panel_name_handler(Msg(chat, "Augustel Test"))
 botmod.panel_format_handler(mkcall("panel_format|api", chat))
@@ -189,9 +191,13 @@ check("api cfg api_style", wcfg.get("api_style") == "augestel_iprn", str(wcfg.ge
 check("numbers_api derived", "numbers" in (wcfg.get("numbers_api") or ""), str(wcfg.get("numbers_api")))
 cfg = botmod.get_panel_config("Augustel Test")
 check("forwarder sees api_style", cfg.get("api_style") == "augestel_iprn")
+botmod.requests.get = real_api_get
 
 print("\n=== wizard: LIVE SOCKET panel ===")
 chat = 104
+import websocket
+real_socket_connect = websocket.create_connection
+websocket.create_connection = lambda *args, **kwargs: pytypes.SimpleNamespace(close=lambda: None)
 botmod.set_state(chat, "add_sms_panel_name")
 botmod.sms_panel_name_handler(Msg(chat, "Socket Test"))
 botmod.panel_format_handler(mkcall("panel_format|socket", chat))
@@ -205,6 +211,7 @@ wcfg = botmod.get_panel_format_config("Socket Test")
 check("socket cfg type socket", wcfg.get("type") == "socket")
 check("socket ws_url stored", wcfg.get("ws_url", "").startswith("wss://"))
 check("no state left after socket save", botmod.get_state(Msg(104, "x")) is None)
+websocket.create_connection = real_socket_connect
 
 
 # ------------------------------------------------------------------ forwarder
