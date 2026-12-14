@@ -7516,7 +7516,9 @@ def _send_dm_card(chat_id, text, kb=None, fallback_text=None):
         if mode:
             kwargs["parse_mode"] = mode
         if markup:
-            kwargs["reply_markup"] = markup
+            # pyTelegramBotAPI passes raw dicts through unchanged; requests
+            # then encodes Python's single-quoted repr, which Telegram rejects.
+            kwargs["reply_markup"] = json.dumps(markup)
         try:
             bot.send_message(chat_id, body, **kwargs)
             if tag != "html+kb":

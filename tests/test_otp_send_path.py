@@ -132,6 +132,27 @@ check("iso from country name hint", bot._otp_group_iso("bad", "Zimbabwe") == "ZW
 links = bot._otp_group_links()
 check("links resolve", links[0].startswith("http") and links[1].startswith("http"), str(links))
 
+# --- DM OTP card keyboard serialization ---------------------------------------
+dm_text, dm_kb = bot.build_otp_card(
+    "+2348012346173", "ks4va7", "GoldPari", "NG",
+    price=0.012, balance=38.771)
+dm_calls = []
+original_send_message = bot.bot.send_message
+bot.bot.send_message = lambda *args, **kwargs: dm_calls.append((args, kwargs))
+try:
+    bot._send_dm_card(12345, dm_text, dm_kb, fallback_text="DM fallback")
+finally:
+    bot.bot.send_message = original_send_message
+dm_markup = json.loads(dm_calls[0][1]["reply_markup"])
+dm_rows = dm_markup["inline_keyboard"]
+check("DM keyboard is sent as valid JSON",
+      isinstance(dm_calls[0][1]["reply_markup"], str)
+      and dm_rows[0][0].get("copy_text", {}).get("text") == "ks4va7",
+      str(dm_markup))
+check("DM money buttons are side-by-side",
+      [button["text"] for button in dm_rows[1]] == ["Added +0.012", "Bal 38.771"],
+      str(dm_rows[1]))
+
 print()
 print("ALL PASSED" if not fails else "FAILURES: " + ", ".join(fails))
 sys.exit(1 if fails else 0)
