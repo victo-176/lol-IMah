@@ -7474,6 +7474,7 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     fallback_message = '' if has_code else str(sms_text or '').strip()
     if fallback_message:
         fb_parts.append("MESSAGE: " + fallback_message)
+        text += "\n\n<blockquote>" + html_mod.escape(fallback_message) + "</blockquote>"
     fallback = "\n".join(p for p in fb_parts if p)
 
     markup = types.InlineKeyboardMarkup()
@@ -7512,15 +7513,18 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                 b.custom_copy_text = str(copy_text_str)
             return b
 
-    # Single green copy button — Group: Service | OTP ; DM: ISO | Header.
-    # The service label intentionally has no link emoji.
+    # OTPs keep the service/header copy label; no-code messages show the full
+    # SMS as a quote and use a dedicated Copy Message button.
     copy_payload = otp_plain if has_code else fallback_message
     if copy_payload:
-        copy_preview = re.sub(r'\s+', ' ', copy_payload).strip()
-        if for_group:
-            copy_label = f"{str(svc or 'OTP')[:28]} | {copy_preview}"
+        if not has_code:
+            copy_label = "Copy Message"
         else:
-            copy_label = (iso_v + " | " + (header if has_code else copy_preview))
+            copy_preview = re.sub(r'\s+', ' ', copy_payload).strip()
+            if for_group:
+                copy_label = f"{str(svc or 'OTP')[:28]} | {copy_preview}"
+            else:
+                copy_label = iso_v + " | " + header
         if len(copy_label) > 64:
             copy_label = copy_label[:63].rstrip() + '…'
         if len(copy_payload) <= 256:

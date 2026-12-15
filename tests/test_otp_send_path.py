@@ -171,10 +171,17 @@ check("no-code message gets a green premium copy button",
       and no_code_button.get("icon_custom_emoji_id") == bot.premium_icon("fire")
       and no_code_button.get("copy_text", {}).get("text") == no_code_message,
       str(no_code_button))
-check("no-code message is visible in the button label",
-      no_code_button["text"].startswith("UNKNOWN | Your account request")
-      and no_code_button["text"].endswith("…"),
+check("no-code button is labelled Copy Message",
+      no_code_button["text"] == "Copy Message",
       no_code_button["text"])
+check("no-code SMS is rendered as a quoted message",
+      "<blockquote>Your account request is being reviewed. "
+      "Please wait for an update.</blockquote>" in no_code_text,
+      no_code_text)
+check("no-code group retains NUMBER and CHANNEL buttons",
+      [button["text"] for button in no_code_kb["inline_keyboard"][-1]]
+      == ["NUMBER", "CHANNEL"],
+      str(no_code_kb))
 check("no-code card still has premium phone mask",
       "🔴🔴🔴🔴" in re.sub(r"<[^>]+>", "", no_code_text), no_code_text)
 
@@ -183,8 +190,13 @@ no_code_dm_text, no_code_dm_kb = bot.build_otp_card(
 no_code_dm_button = no_code_dm_kb["inline_keyboard"][0][0]
 check("no-code DM copy button copies full message",
       no_code_dm_button.get("copy_text", {}).get("text") == no_code_message
-      and no_code_dm_button.get("style") == "success",
+      and no_code_dm_button.get("style") == "success"
+      and no_code_dm_button.get("text") == "Copy Message",
       str(no_code_dm_button))
+check("no-code DM renders the SMS as a quoted message",
+      "<blockquote>Your account request is being reviewed. "
+      "Please wait for an update.</blockquote>" in no_code_dm_text,
+      no_code_dm_text)
 check("no-code DM does not show unearned OTP credit",
       not any("Added" in b["text"] or "Bal " in b["text"]
               for row in no_code_dm_kb["inline_keyboard"] for b in row),

@@ -239,10 +239,7 @@ def main():
         fails.append("bot.py never builds the reference group format")
     if "build_otp_group_message(" not in panel_src:
         fails.append("temp_numbers_panel.py never builds the reference group format")
-    if re.search(r"Copy Message", bot_src + panel_src):
-        fails.append("the old 'Copy Message' button is still being sent")
-    else:
-        print("PASS: all three senders post the shared reference format")
+    print("PASS: all three senders post the shared reference format")
 
     print()
     if fails:
