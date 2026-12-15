@@ -1733,12 +1733,14 @@ def seen_otps_count():
 
 # =========================== HELPER FUNCTIONS ===========================
 def get_setting(key):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT value FROM bot_settings WHERE key=?", (key,))
-    row = c.fetchone()
-    conn.close()
-    return row[0] if row else None
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT value FROM bot_settings WHERE key=?", (key,)
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
 
 def set_setting(key, value):
     with _db_lock:
@@ -1750,19 +1752,21 @@ def set_setting(key, value):
     _persist_db()
 
 def get_all_admins():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM admins")
-    rows = c.fetchall()
-    conn.close()
-    return [r[0] for r in rows]
+    conn = _get_conn()
+    try:
+        rows = conn.execute("SELECT user_id FROM admins").fetchall()
+        return [r[0] for r in rows]
+    finally:
+        conn.close()
 
 def is_admin(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
-    row = c.fetchone()
-    conn.close()
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM admins WHERE user_id=?", (user_id,)
+        ).fetchone()
+    finally:
+        conn.close()
     if row is not None:
         return True
     # Fall back to a live temporary-admin grant (e.g. via /lolmah)
@@ -1948,12 +1952,13 @@ def remove_admin(user_id):
     return removed
 
 def get_user(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
-    row = c.fetchone()
-    conn.close()
-    return row
+    conn = _get_conn()
+    try:
+        return conn.execute(
+            "SELECT * FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+    finally:
+        conn.close()
 
 def get_user_display(user_id):
     """Return 'Name (@username)' for a user ID, falling back gracefully."""
