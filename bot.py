@@ -14,8 +14,9 @@ V8 (this build):
 - Panel sender fields that are really a shortcode / phone number ("12018906517")
   are sanitised to a real app name instead of leaking into the card header.
 - Balance crediting self-heals a missing users row, so an OTP can never be
-  received without the credit landing, and a zero/unknown rate falls back to
-  the configured default instead of crediting 0.
+  received without the credit landing. Every OTP pays exactly the price the
+  admin set on its folder (or on that one file); there is no global default
+  rate to fall back to, and stock cannot be saved without a price.
 - "New Stock Added" broadcast is wired back to the upload flow (admin toggle
   `stock_broadcast_on`, default on) and the admin broadcast has 429 back-off,
   throttling and a real error report.
@@ -289,14 +290,10 @@ def credit_user_balance(user_id, amount, reason="otp", number=None,
     except (TypeError, ValueError):
         amount = 0.0
     if amount <= 0:
-        # Never credit a silent zero: an unknown/missing rate must fall back to
-        # the configured default instead of paying the user nothing.
-        try:
-            amount = float(get_otp_price() or 0.006)
-        except Exception:
-            amount = 0.006
-        logger.warning(f"credit for {user_id} had no usable amount - "
-                       f"falling back to default {amount}")
+        # No amount means no credit. There is no global rate to fall back to:
+        # every number is paid at the price the admin set on its folder.
+        logger.warning(f"credit for {user_id} had no usable amount - skipped")
+        return get_balance(user_id)
     # Binary floats accumulate dust over thousands of credits (x.9999999), which
     # then shows on the card and can make a "0.018" balance read as 0.017.
     amount = round(float(amount), 6)
@@ -1464,7 +1461,6 @@ def init_db():
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('support_link', 'https://t.me/Jibohu1')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('cooldown', '60')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('num_per_request', '1')")
-        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_price', '0.006')")
         # OTP card format knobs (Admin Panel -> OTP Card)
         for _k, _v in (
             ('otp_card_on', '1'),
@@ -1480,11 +1476,9 @@ def init_db():
             ('otp_card_box_premium', '0'),
             ('otp_card_botlink', '0'),
             ('traffic_window_minutes', '60'),
-            # Credits: 'max' pays the higher of combo price / global rate,
-            # 'combo' pays the combo price exactly. Dedupe stops a re-polled
-            # OTP from paying twice. Service filter ships OFF so real traffic
-            # is never dropped silently.
-            ('credit_mode', 'max'),
+            # Dedupe stops a re-polled OTP from paying twice. Every OTP is
+            # paid at the price set on its folder/file. Service filter ships
+            # OFF so real traffic is never dropped silently.
             ('credit_dedupe', '1'),
             ('service_filter_on', '0'),
         ):
@@ -1540,6 +1534,27 @@ def init_db():
             created_by INTEGER,
             created_at TEXT
         )''')
+        # The folder owns one rate. Rows carry it too, but keeping it on the
+        # folder means "Price per OTP" shows the admin's number even when a
+        # single file inside the folder was repriced on its own, and a file
+        # added later can inherit it instead of guessing.
+        _sf_cols = [r[1] for r in c.execute("PRAGMA table_info(stock_folders)")]
+        if "price_per_otp" not in _sf_cols:
+            c.execute("ALTER TABLE stock_folders ADD COLUMN price_per_otp REAL")
+        # Old stock could be saved with no price at all. Now that every number
+        # is paid at its folder's rate, stamp that rate onto those rows once so
+        # nothing is left unpriced (an unpriced number pays nothing).
+        try:
+            _rates = {r[0]: r[1] for r in c.execute(
+                "SELECT name, price_per_otp FROM stock_folders "
+                "WHERE price_per_otp IS NOT NULL AND price_per_otp > 0")}
+            for _fname, _rate in _rates.items():
+                c.execute("UPDATE combos SET price_per_otp=? "
+                          "WHERE folder_name=? "
+                          "AND (price_per_otp IS NULL OR price_per_otp <= 0)",
+                          (_rate, _fname))
+        except Exception as _rate_err:
+            logger.warning(f"folder price backfill skipped: {_rate_err}")
         # Legacy folder rows predate file_name: treat each as its own file named
         # after the folder so the new file list can show and manage them.
         c.execute("UPDATE combos SET file_name = folder_name "
@@ -2146,17 +2161,15 @@ def get_user_by_number(number):
 # stamp below so new stock is seen immediately.
 _APP_LOOKUP_CACHE = {}
 _FOLDER_APP_LOOKUP_CACHE = {}
-_PRICE_LOOKUP_CACHE = {}
 _APP_LOOKUP_TTL = 60
 _APP_LOOKUP_STAMP = [0]
 
 
 def invalidate_app_lookup():
-    """Drop the number->app and number->price caches (stock changed)."""
+    """Drop the number->app cache (called whenever stock changes)."""
     _APP_LOOKUP_STAMP[0] += 1
     _APP_LOOKUP_CACHE.clear()
     _FOLDER_APP_LOOKUP_CACHE.clear()
-    _PRICE_LOOKUP_CACHE.clear()
 
 
 def get_app_for_folder_number(number, folder_name):
@@ -2273,16 +2286,153 @@ def get_app_for_number(number):
     _APP_LOOKUP_CACHE[target] = (stamp, time.time(), found)
     return found
 
-def get_otp_price():
-    """Fallback rate, used only for a number with no folder/file price.
-
-    This is NOT the price of stock. Every folder and file carries the
-    price_per_otp the admin typed when adding it, and that price always wins.
-    """
+def _positive_price(value):
+    """float(price) when it is a usable positive number, else None."""
     try:
-        return float(get_setting('otp_price') or 0.006)
+        p = float(value)
     except (TypeError, ValueError):
-        return 0.006
+        return None
+    return p if p > 0 else None
+
+
+def _parse_price(text):
+    """Parse an admin-typed price: 0.01 / $0.01 / 0,01. None when unusable."""
+    raw = str(text or "").strip().replace("$", "").replace(",", ".").replace(" ", "")
+    p = _positive_price(raw)
+    return round(p, 6) if p is not None else None
+
+
+def folder_price(folder_name):
+    """The price the admin set on a folder, or None when it has none.
+
+    The rate stored on the folder wins. Folders created before that column
+    existed fall back to the newest priced row inside them, so old stock keeps
+    crediting exactly what it did before.
+    """
+    if not folder_name:
+        return None
+    try:
+        rows = _up_read("SELECT price_per_otp FROM stock_folders WHERE name=?",
+                        (folder_name,))
+        if rows:
+            p = _positive_price(rows[0][0])
+            if p is not None:
+                return p
+    except Exception as e:
+        logger.debug(f"folder_price({folder_name!r}) folder row: {e}")
+    try:
+        rows = _up_read(
+            "SELECT price_per_otp FROM combos WHERE folder_name=? "
+            "AND price_per_otp IS NOT NULL AND price_per_otp > 0 "
+            "ORDER BY id DESC LIMIT 1", (folder_name,))
+    except Exception as e:
+        logger.debug(f"folder_price({folder_name!r}): {e}")
+        return None
+    return _positive_price(rows[0][0]) if rows else None
+
+
+def _set_folder_rate(folder_name, price):
+    """Store the folder's own rate. Creates the folder row when missing."""
+    p = _positive_price(price)
+    if not folder_name or p is None:
+        return False
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("INSERT OR IGNORE INTO stock_folders (name, created_at) "
+                      "VALUES (?, ?)",
+                      (folder_name, datetime.now().strftime("%Y-%m-%d %H:%M")))
+            c.execute("UPDATE stock_folders SET price_per_otp=? WHERE name=?",
+                      (p, folder_name))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return True
+
+
+def file_price(folder_name, file_name):
+    """The price set on one file inside a folder, or None."""
+    if not file_name:
+        return folder_price(folder_name)
+    try:
+        rows = _up_read(
+            "SELECT price_per_otp FROM combos WHERE folder_name=? AND file_name IS ? "
+            "AND price_per_otp IS NOT NULL AND price_per_otp > 0 "
+            "ORDER BY id DESC LIMIT 1", (folder_name, file_name))
+    except Exception as e:
+        logger.debug(f"file_price({folder_name!r},{file_name!r}): {e}")
+        return folder_price(folder_name)
+    p = _positive_price(rows[0][0]) if rows else None
+    # A file with no price of its own is paid at the folder's rate, so report
+    # that rate instead of "not set".
+    return p if p is not None else folder_price(folder_name)
+
+
+def _count_numbers(rows):
+    """How many numbers a [(numbers_json,)] result holds."""
+    total = 0
+    for (nums_json,) in rows or []:
+        try:
+            total += len(json.loads(nums_json or "[]"))
+        except Exception:
+            continue
+    return total
+
+
+def set_folder_price(folder_name, price):
+    """Write one admin-chosen price onto every number in a folder.
+
+    Returns the number of *numbers* repriced, which is what the admin sees.
+    """
+    p = _positive_price(price)
+    if not folder_name or p is None:
+        return 0
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            rows = c.execute("SELECT numbers FROM combos WHERE folder_name=?",
+                             (folder_name,)).fetchall()
+            touched = _count_numbers(rows)
+            c.execute("UPDATE combos SET price_per_otp=? WHERE folder_name=?",
+                      (p, folder_name))
+            # The folder keeps the rate as well: an empty folder still has a
+            # price, and "Keep folder price" can offer it for the next upload.
+            c.execute("INSERT OR IGNORE INTO stock_folders (name, created_at) "
+                      "VALUES (?, ?)",
+                      (folder_name, datetime.now().strftime("%Y-%m-%d %H:%M")))
+            c.execute("UPDATE stock_folders SET price_per_otp=? WHERE name=?",
+                      (p, folder_name))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return touched
+
+
+def set_file_price(folder_name, file_name, price):
+    """Write one admin-chosen price onto every number of a single file."""
+    p = _positive_price(price)
+    if not folder_name or p is None:
+        return 0
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            rows = c.execute("SELECT numbers FROM combos "
+                             "WHERE folder_name=? AND file_name IS ?",
+                             (folder_name, file_name)).fetchall()
+            touched = _count_numbers(rows)
+            c.execute("UPDATE combos SET price_per_otp=? "
+                      "WHERE folder_name=? AND file_name IS ?",
+                      (p, folder_name, file_name))
+            conn.commit()
+        finally:
+            conn.close()
+    _persist_db()
+    return touched
 
 def _combo_number_match(target, cn):
     """Rank a combo entry against an incoming number.
@@ -2308,136 +2458,11 @@ def _combo_number_match(target, cn):
         return (1, len(cn))
     return None
 
-def get_folder_price(folder_name):
-    """The price_per_otp the admin set on a folder (newest priced row), or None.
-
-    Only an explicit, positive admin price counts. Nothing here reads the
-    global fallback rate: a folder price is the price.
-    """
-    folder = str(folder_name or "").strip()
-    if not folder:
-        return None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        try:
-            rows = conn.execute(
-                "SELECT price_per_otp FROM combos "
-                "WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?)) "
-                "AND price_per_otp IS NOT NULL AND price_per_otp > 0 "
-                "ORDER BY id DESC LIMIT 1", (folder,)).fetchall()
-        finally:
-            conn.close()
-    except Exception as e:
-        logger.debug(f"get_folder_price error: {e}")
-        return None
-    for (value,) in rows:
-        try:
-            price = float(value)
-        except (TypeError, ValueError):
-            continue
-        if price > 0:
-            return round(price, 6)
-    return None
-
-
-def get_file_price(folder_name, file_name):
-    """The price_per_otp stored on one file inside a folder, or None."""
-    folder = str(folder_name or "").strip()
-    if not folder:
-        return None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        try:
-            rows = conn.execute(
-                "SELECT price_per_otp FROM combos "
-                "WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?)) AND file_name IS ? "
-                "AND price_per_otp IS NOT NULL AND price_per_otp > 0 "
-                "ORDER BY id DESC LIMIT 1", (folder, file_name)).fetchall()
-        finally:
-            conn.close()
-    except Exception as e:
-        logger.debug(f"get_file_price error: {e}")
-        return None
-    for (value,) in rows:
-        try:
-            price = float(value)
-        except (TypeError, ValueError):
-            continue
-        if price > 0:
-            return round(price, 6)
-    return None
-
-
-def _parse_price(value):
-    """A positive price as float, or None. Accepts '0,01' and '$0.01'."""
-    if value is None:
-        return None
-    try:
-        price = float(str(value).replace("$", "").replace(",", ".").strip())
-    except (TypeError, ValueError):
-        return None
-    if price <= 0:
-        return None
-    return round(price, 6)
-
-
-def set_folder_price(folder_name, price):
-    """Apply one price to every number in a folder. Returns rows updated."""
-    folder = str(folder_name or "").strip()
-    price = _parse_price(price)
-    if not folder or price is None:
-        return 0
-    changed = 0
-    with _db_lock:
-        conn = _get_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE combos SET price_per_otp=? "
-                "WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?))",
-                (price, folder))
-            changed = c.rowcount or 0
-            conn.commit()
-        finally:
-            conn.close()
-    _persist_db()
-    invalidate_app_lookup()
-    logger.info(f"[PRICE] folder {folder!r} -> ${price:.4f} ({changed} rows)")
-    return changed
-
-
-def set_file_price(folder_name, file_name, price):
-    """Apply one price to every row of one file. Returns rows updated."""
-    folder = str(folder_name or "").strip()
-    price = _parse_price(price)
-    if not folder or price is None:
-        return 0
-    changed = 0
-    with _db_lock:
-        conn = _get_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE combos SET price_per_otp=? "
-                "WHERE LOWER(TRIM(folder_name)) = LOWER(TRIM(?)) AND file_name IS ?",
-                (price, folder, file_name))
-            changed = c.rowcount or 0
-            conn.commit()
-        finally:
-            conn.close()
-    _persist_db()
-    invalidate_app_lookup()
-    logger.info(f"[PRICE] {folder!r}/{file_name!r} -> ${price:.4f} ({changed} rows)")
-    return changed
-
-
 def get_price_for_number(number, app_hint=None):
-    """The folder/file price_per_otp that applies to this number, or None.
+    """Return the combo/folder price_per_otp for a number, or None if unset.
 
-    Only a price the admin typed when adding the folder/file is returned — the
-    global fallback rate is never mixed in here. A row whose own price column
-    is empty (legacy upload that skipped the price step) inherits the price of
-    its folder, so one folder-level price fixes the whole folder.
+    Prefer rows whose app_name OR folder_name matches app_hint, then the
+    strongest number match. Only rows with a positive price_per_otp count.
     """
     if not number:
         return None
@@ -2445,91 +2470,84 @@ def get_price_for_number(number, app_hint=None):
     if not target:
         return None
     hint_l = str(app_hint or "").strip().lower()
-    cache_key = (target, hint_l)
-    stamp = _APP_LOOKUP_STAMP[0]
-    hit = _PRICE_LOOKUP_CACHE.get(cache_key)
-    if hit and hit[0] == stamp and (time.time() - hit[1]) < _APP_LOOKUP_TTL:
-        return hit[2]
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        try:
-            rows = conn.execute(
-                "SELECT numbers, app_name, price_per_otp, folder_name FROM combos "
-                "ORDER BY id DESC").fetchall()
-        finally:
-            conn.close()
+        rows = _up_read("SELECT id, numbers, app_name, price_per_otp, folder_name, "
+                        "file_name FROM combos ORDER BY id")
     except Exception as e:
-        logger.debug(f"get_price_for_number error: {e}")
-        return None
+        # An unusual old table without the id column must still price stock:
+        # falling out here would silently stop every credit on the bot.
+        logger.debug(f"get_price_for_number (id) failed: {e}")
+        try:
+            rows = [(0,) + tuple(r) for r in _up_read(
+                "SELECT numbers, app_name, price_per_otp, folder_name, file_name "
+                "FROM combos")]
+        except Exception as e2:
+            logger.debug(f"get_price_for_number error: {e2}")
+            return None
+    try:
+        folder_rates = {_n: _positive_price(_p) for _n, _p in _up_read(
+            "SELECT name, price_per_otp FROM stock_folders")}
+    except Exception:
+        folder_rates = {}
 
-    # Folder-level prices, newest priced row per folder (rows are id DESC).
-    folder_prices = {}
-    for row in rows:
-        folder_l = str(row[3] or "").strip().lower()
-        price = _parse_price(row[2])
-        if folder_l and price is not None and folder_l not in folder_prices:
-            folder_prices[folder_l] = price
+    # Rows saved before a price was mandatory inherit the price of the file /
+    # folder they sit in, so old stock is paid at the admin's folder rate
+    # instead of dropping to some global number.
+    folder_prices, file_prices = {}, {}
+    for _id, _nums, _app, _row_price, _folder, _fname in rows:
+        _p = _positive_price(_row_price)
+        if _p is None:
+            continue
+        if _folder:
+            folder_prices[_folder] = _p
+            if _fname:
+                file_prices[(_folder, _fname)] = _p
 
     best = None  # (rank, price) — highest rank wins
     for row in rows:
-        nums_json, row_app, row_price, folder = row[0], row[1], row[2], row[3]
-        folder_l = str(folder or "").strip().lower()
-        price = _parse_price(row_price)
-        if price is None:
-            price = folder_prices.get(folder_l)
-        if price is None:
+        row_id, nums_json, row_app, price = row[0], row[1], row[2], row[3]
+        folder = row[4] if len(row) > 4 else None
+        fname = row[5] if len(row) > 5 else None
+        p = _positive_price(price)
+        if p is None:
+            p = (file_prices.get((folder, fname)) or
+                 folder_rates.get(folder) or folder_prices.get(folder))
+        if p is None:
             continue
         try:
             nums = json.loads(nums_json) if isinstance(nums_json, str) else (nums_json or [])
         except Exception:
             continue
         app_l = str(row_app or "").strip().lower()
+        folder_l = str(folder or "").strip().lower()
         # Strong match if hint equals app OR folder name
         app_match = bool(hint_l) and (hint_l == app_l or hint_l == folder_l or
-                                      (hint_l and app_l and hint_l in app_l) or
-                                      (hint_l and folder_l and hint_l in folder_l))
+                                       (hint_l and app_l and hint_l in app_l) or
+                                       (hint_l and folder_l and hint_l in folder_l))
         for n in nums:
             tier = _combo_number_match(target, clean_number(n))
             if tier is None:
                 continue
-            rank = (1 if app_match else 0, tier[0], tier[1])
+            # row_id breaks ties the same way every time (newest row wins), so
+            # the same number can never pay two different rates on two polls.
+            rank = (1 if app_match else 0, tier[0], tier[1], row_id)
             if best is None or rank > best[0]:
-                best = (rank, price)
-
-    result = best[1] if best else None
-    if len(_PRICE_LOOKUP_CACHE) > 20000:
-        _PRICE_LOOKUP_CACHE.clear()
-    _PRICE_LOOKUP_CACHE[cache_key] = (stamp, time.time(), result)
-    return result
-
-
-def get_credit_mode():
-    """Kept for compatibility — the folder/file price always wins now.
-
-    The old 'max' mode compared the folder price with the global rate and paid
-    whichever was higher, which is exactly why a folder set to a lower price
-    kept crediting the default rate.
-    """
-    return 'combo'
-
+                best = (rank, p)
+    return best[1] if best else None
 
 def resolve_credit_price(number, app_hint=None):
-    """What one OTP on this number pays, guaranteed > 0.
+    """What one OTP on this number pays: the price the admin set, nothing else.
 
-    The price the admin set on the folder/file is THE price: it is never
-    replaced, raised or lowered by the global fallback rate. The fallback is
-    used only for a number that carries no folder/file price at all.
+    There is no global / fallback rate anywhere in the credit path. When the
+    number has no price on its folder, this returns 0 and the OTP is not
+    charged at all (credit_otp_for_user skips it and logs a warning) instead
+    of quietly paying some other number that the admin never typed.
     """
-    combo = _parse_price(get_price_for_number(number, app_hint=app_hint))
-    if combo is not None:
-        return combo
-    try:
-        base = float(get_otp_price() or 0.006)
-    except (TypeError, ValueError):
-        base = 0.006
-    if base <= 0:
-        base = 0.006
-    return round(max(base, 0.000001), 6)
+    price = _positive_price(get_price_for_number(number, app_hint=app_hint))
+    if price is None:
+        logger.warning(f"[PRICE] no price set for {number} (app={app_hint})")
+        return 0.0
+    return round(price, 6)
 
 
 def resolve_otp_price(number, app_hint=None):
@@ -2585,12 +2603,16 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
                                   extra_hints=[get_setting('default_app')])
     if price is None:
         price = resolve_credit_price(number, app_hint=service)
-    try:
-        price = float(price)
-    except (TypeError, ValueError):
-        price = resolve_credit_price(number, app_hint=service)
-    if price <= 0:
-        price = resolve_credit_price(number, app_hint=service)
+    else:
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            price = resolve_credit_price(number, app_hint=service)
+    if _positive_price(price) is None:
+        # No price on this number's folder. Never substitute a global rate:
+        # nothing is paid until the admin sets the price on that stock.
+        logger.warning(f"[CREDIT] no price set for {number} (app={service}) - skipped")
+        return None, get_balance(user_id)
 
     try:
         dedupe_enabled = str(get_setting('credit_dedupe') or '1') != '0'
@@ -2619,7 +2641,7 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
                         f"on {number} - already paid")
             return price, get_balance(user_id)
         logger.info(f"[CREDIT] user {user_id} +{price} -> {new_balance} "
-                    f"(app={service}, mode={get_credit_mode()})")
+                    f"(app={service})")
     except Exception as e:
         logger.error(f"[CREDIT] failed for user {user_id}: {e}")
         return price, None
@@ -2878,14 +2900,9 @@ def save_combo(country_code, numbers, user_id=None, app_name="WhatsApp", broadca
                 conn.close()
         _persist_db()
         return
-    # Public combo – a row never goes in without a real price: use the one
-    # given, else the price this folder already carries.
-    price_per_otp = _parse_price(price_per_otp)
-    if price_per_otp is None and folder_name:
-        price_per_otp = get_folder_price(folder_name)
-    # The write happens inside the lock and the handle is closed in a finally
-    # block: a failed INSERT used to leave the connection open and the next
-    # writer hit "database is locked".
+    # Public combo – determine next index. The write happens inside the lock and
+    # the handle is closed in a finally block: a failed INSERT used to leave the
+    # connection open and the next writer hit "database is locked".
     with _db_lock:
         conn = _get_conn()
         try:
@@ -3022,9 +3039,7 @@ def get_folder_summary(folder_name):
             countries.append(cc)
     total = sum(len(r[2]) for r in rows)
     app_name = rows[0][3] if rows else "WhatsApp"
-    price = get_folder_price(folder_name)
-    if price is None:
-        price = _rows_price(rows)
+    price = _rows_price(rows)
     prefix = next((r[5] for r in rows if r[5]), None) or detect_prefix(
         [n for r in rows for n in r[2]])
     return {"total": total, "countries": countries, "price": price,
@@ -3231,9 +3246,9 @@ def show_folder_stock(chat_id, msg_id, key, page=0, cc_filter=None):
             + " ".join(_flag_for(cc) for cc in countries[:6])]
     if prefix:
         head.append(f"{pe('num', chr(0x1F522))} <b>Prefix:</b> <code>{html_mod.escape(str(prefix))}</code>")
-    if price is not None:
-        head.append(f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> "
-                    f"<code>{float(price):.4f} $ / OTP</code>")
+    price_txt = (f"<code>{float(price):.4f} $ / OTP</code>" if price is not None
+                 else "<i>not set</i>")
+    head.append(f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> {price_txt}")
     head.append(f"{pe('stats', chr(0x1F4CA))} <b>Available:</b> <b>{len(avail)}</b> / {total}")
     head.append("\u2501" * 13)
     if not chunk:
@@ -3552,12 +3567,8 @@ def show_folder_files(chat_id, msg_id, folder_name, notice=None, page=0):
     start = page * UP_FILES_PER_PAGE
     chunk = files[start:start + UP_FILES_PER_PAGE]
 
-    folder_price = get_folder_price(folder_name)
     lines = [f"{pe('archive', chr(0x1F4C2))} <b>{html_mod.escape(folder_name)}</b>",
              "\u2501" * 19,
-             f"{pe('dollar', chr(0x1F4B5))} <b>Price/OTP:</b> "
-             + (f"<code>${folder_price:.4f}</code>" if folder_price is not None
-                else "<b>not set</b> \u2014 tap the price button below"),
              f"{pe('file', chr(0x1F4C4))} <b>Files:</b> {len(files)}  \u00b7  "
              f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> "
              f"{sum(f['total'] for f in files)}"]
@@ -3565,12 +3576,13 @@ def show_folder_files(chat_id, msg_id, folder_name, notice=None, page=0):
         lines.append(f"Page {page + 1}/{pages}")
     if notice:
         lines.append(notice)
+    _folder_rate = folder_price(folder_name)
     if files:
         lines.append("")
         for i, meta in enumerate(chunk, start + 1):
             flags = " ".join(_flag_for(cc) for cc in meta["countries"][:4]) or "\u2014"
-            price = meta["price"] if meta["price"] is not None else folder_price
-            price_txt = f"${float(price):.4f}" if price is not None else "no price"
+            price = meta["price"] if meta["price"] is not None else _folder_rate
+            price_txt = f"${float(price):.4f}" if price is not None else "not set"
             when = (meta["uploaded_at"] or "")[:10]
             lines.append(f"<b>{i}. {_file_label(meta['file_name'])}</b>")
             lines.append(f"    {flags} \u00b7 {meta['total']} numbers \u00b7 "
@@ -3600,9 +3612,10 @@ def show_folder_files(chat_id, msg_id, folder_name, notice=None, page=0):
                               style="primary"))
         if pager:
             markup.row(*pager)
-    markup.add(ibtn(f"\U0001F4B5 Price per OTP"
-                    + (f": ${folder_price:.4f}" if folder_price is not None else " (not set)"),
-                    callback_data="up_price_folder", style="success", icon="dollar"))
+    _fp_now = _folder_rate
+    _fp_lbl = f"${_fp_now:.4f}" if _fp_now is not None else "not set"
+    markup.add(ibtn(f"\U0001F4B0 Price per OTP ({_fp_lbl})",
+                    callback_data="up_fprice", style="success", icon="dollar"))
     markup.add(ibtn("\u2795 Add another .txt file", callback_data="up_file_new",
                     style="success", icon="plus"))
     markup.add(ibtn("\U0001F5D1 Delete folder", callback_data="up_folder_del",
@@ -3628,10 +3641,10 @@ def show_file_detail(chat_id, msg_id, folder_name, file_name):
             countries.append(cc)
         app, price = a or app, (p if p is not None else price)
         prefix = prefix or pre
-    if price is None:
-        # Legacy rows uploaded before the price was required: show the folder
-        # price that actually applies to them.
-        price = get_folder_price(folder_name)
+    if _positive_price(price) is None:
+        # Rows without their own price are paid at the folder rate - show that,
+        # not "not set", which looked like the file paid nothing.
+        price = folder_price(folder_name)
     nav = _UP_NAV.setdefault(chat_id, {"folder": None, "files": [], "folders": []})
     nav["folder"] = folder_name
     try:
@@ -3648,8 +3661,7 @@ def show_file_detail(chat_id, msg_id, folder_name, file_name):
              f"({len(countries)})",
              f"{app_emoji_html(app)} <b>App:</b> {html_mod.escape(str(app))}",
              f"{pe('dollar', chr(0x1F4B5))} <b>Price/OTP:</b> "
-             + (f"<code>${float(price):.4f}</code>" if price is not None
-                else "<b>not set</b> \u2014 tap the price button below"),
+             + (f"<code>${float(price):.4f}</code>" if price is not None else "<i>not set</i>"),
              f"{pe('num', chr(0x1F522))} <b>Prefix:</b> "
              + (f"<code>{html_mod.escape(str(prefix))}</code>" if prefix else "\u2014"),
              f"{pe('stats', chr(0x1F4CA))} <b>Numbers:</b> {len(nums)}",
@@ -3661,13 +3673,14 @@ def show_file_detail(chat_id, msg_id, folder_name, file_name):
 
     markup = types.InlineKeyboardMarkup(row_width=1)
     if idx is not None:
+        _fpr = _positive_price(price)
+        _fpr_lbl = f"${_fpr:.4f}" if _fpr is not None else "not set"
+        markup.add(ibtn(f"\U0001F4B0 Change price/OTP ({_fpr_lbl})",
+                        callback_data=f"up_fpricef|{idx}", style="success", icon="dollar"))
         markup.row(
             ibtn("Rename", callback_data=f"up_r|{idx}", style="success", icon="settings"),
             ibtn("Delete", callback_data=f"up_d|{idx}", style="danger", icon="trash"),
         )
-        markup.add(ibtn(f"\U0001F4B5 Change price/OTP"
-                        + (f" (${float(price):.4f})" if price is not None else " (not set)"),
-                        callback_data=f"up_price_file|{idx}", style="success", icon="dollar"))
     markup.add(ibtn("Back", callback_data="up_folder_open", style="primary", icon="back"))
     text = "\n".join(lines)
     try:
@@ -3901,26 +3914,24 @@ def show_upload_apps(chat_id, msg_id, state):
 
 
 def show_upload_price(chat_id, msg_id, state):
-    """Price prompt after the app is picked. The price is required.
-
-    There is no "skip to default" any more: the number typed here is what every
-    OTP from this file pays, so the wizard cannot move on without it.
-    """
+    """Price prompt after the app is picked. A price is required: there is no
+    global default anywhere, the file pays exactly what the admin types here."""
     pending = _up_pending(state)
-    folder_price = get_folder_price(pending.get("folder"))
+    folder = pending.get("folder")
+    current = folder_price(folder) if folder else None
     markup = types.InlineKeyboardMarkup(row_width=1)
-    if folder_price is not None:
-        markup.add(ibtn(f"Keep folder price (${folder_price:.4f})",
-                        callback_data="up_price_keep_folder",
-                        style="success", icon="checkmark"))
+    if current is not None:
+        markup.add(ibtn(f"Keep folder price (${current:.4f})",
+                        callback_data="up_price_keep", style="primary", icon="dollar"))
     markup.add(ibtn("Cancel", callback_data="up_cancel", style="danger", icon="cross"))
     text = (f"{pe('fire', chr(0x1F525))} <b>APP:</b> "
             f"{html_mod.escape(str(pending.get('app') or 'WhatsApp'))}\n\n"
             f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP</b>\n"
             "Send the price per OTP for this file (e.g. <code>0.01</code>).\n"
-            "Every OTP from this file will pay exactly this price."
-            + (f"\n\nThis folder is currently <code>${folder_price:.4f}</code>." 
-               if folder_price is not None else ""))
+            "This is the rate users are credited at, so it is required.")
+    if current is not None:
+        text += (f"\n\nThis folder is at <code>${current:.4f}</code> \u2014 "
+                 "tap the button to reuse it.")
     try:
         bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
                               parse_mode="HTML", reply_markup=markup)
@@ -3967,31 +3978,28 @@ def _stock_number_keys():
 def save_uploaded_file(pending, admin_id):
     """Write a parsed .txt into stock, one row per country. Never broadcasts.
 
-    Returns (saved, price_changed):
-
-    * saved — how many numbers were inserted.
-    * price_changed — rows whose price was rewritten because the file was
-      already fully in stock. Re-uploading a file to change its rate is a real
-      admin flow, and it used to dead-end on "nothing new to add" while the old
-      price silently stayed in the database.
-
-    The price comes from the wizard and is required. Numbers already present
-    anywhere in stock are skipped: storing the same line twice let the
-    allocator hand one number to two different users.
+    Numbers already present anywhere in stock are skipped: re-uploading the same
+    .txt (or a file overlapping another folder) used to store the same lines
+    twice, and the allocator could then hand one line to two different users.
     """
     folder = pending.get("folder")
     file_name = pending.get("file_name")
     groups = pending.get("groups") or {}
     app = pending.get("app") or "WhatsApp"
+    price = _positive_price(pending.get("price"))
+    if price is None and folder:
+        price = folder_price(folder)
     prefix = pending.get("prefix")
-    price = _parse_price(pending.get("price"))
-    if price is None:
-        # Never write a priceless row: fall back to the price this folder
-        # already carries, otherwise the caller has to ask for one.
-        price = get_folder_price(folder)
-    if not folder or not groups or price is None:
+    if not folder or not groups:
         return 0, 0
-
+    if price is None:
+        # Never write stock that has no admin-set price — it would be served free.
+        logger.warning(f"save_uploaded_file: no price for {folder!r}/{file_name!r} - refused")
+        return 0, 0
+    # The first priced upload defines the folder's rate, so the folder screen
+    # and "Keep folder price" have one admin number to show from then on.
+    if folder_price(folder) is None:
+        _set_folder_rate(folder, price)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     known = _stock_number_keys()
     cleaned = {}
@@ -4006,19 +4014,25 @@ def save_uploaded_file(pending, admin_id):
         if kept:
             cleaned[cc] = kept
     if not cleaned:
-        # Nothing new, but the price the admin just typed still has to land.
-        changed = set_file_price(folder, file_name, price)
-        if not changed:
-            # No rows under this exact file name — the folder may still hold
-            # the same numbers under another file, so apply it folder-wide.
-            changed = set_folder_price(folder, price)
-        return 0, changed
-
+        # Nothing new, but a re-upload is also how a file's rate gets changed:
+        # write the price onto the rows that are already there.
+        if price is None:
+            return 0, 0
+        return 0, set_file_price(folder, file_name, price)
     saved = 0
+    updated = 0
     with _db_lock:
         conn = _get_conn()
         try:
             c = conn.cursor()
+            if price is not None:
+                existing = c.execute("SELECT numbers FROM combos "
+                                     "WHERE folder_name=? AND file_name IS ?",
+                                     (folder, file_name)).fetchall()
+                updated = _count_numbers(existing)
+                c.execute("UPDATE combos SET price_per_otp=? "
+                          "WHERE folder_name=? AND file_name IS ?",
+                          (price, folder, file_name))
             for cc, nums in cleaned.items():
                 c.execute("SELECT MAX(combo_index) FROM combos WHERE country_code=?", (cc,))
                 max_idx = c.fetchone()[0]
@@ -4036,12 +4050,7 @@ def save_uploaded_file(pending, admin_id):
         finally:
             conn.close()
     _persist_db()
-    # The number -> app / number -> price caches are now stale.
-    try:
-        invalidate_app_lookup()
-    except Exception:
-        pass
-    return saved, 0
+    return saved, updated
 
 
 def notify_admins_new_stock(folder, file_name):
@@ -4061,49 +4070,35 @@ def notify_admins_new_stock(folder, file_name):
 
 
 def _up_finish(chat_id, msg_id, state, user_id):
-    """Save the pending file, then show the folder's file list again.
-
-    A file can only be saved with a price. If the wizard somehow reached this
-    point without one (old state, old button), the admin is asked for it again
-    instead of a priceless row landing in the database.
-    """
+    """Save the pending file, then show the folder's file list again."""
     pending = _up_pending(state)
     folder, file_name = pending.get("folder"), pending.get("file_name")
-    if not folder:
-        state.pop("up_pending", None)
-        state.pop("step", None)
+    price = _positive_price(pending.get("price"))
+    if price is None and folder:
+        price = folder_price(folder)
+    if folder and price is None:
+        # A file with no price would be paid at nothing — ask for the price.
+        state["step"] = "up_price"
         _up_store(chat_id, user_id, state)
-        show_upload_home(chat_id, msg_id)
+        bot.send_message(chat_id, f"{pe('warning_yellow', chr(0x26A0))} <b>PRICE REQUIRED</b>\n\n"
+                                  "Send the price per OTP for this file (e.g. <code>0.01</code>) "
+                                  "before it is saved:", parse_mode="HTML")
         return
-
-    if _parse_price(pending.get("price")) is None:
-        inherited = get_folder_price(folder)
-        if inherited is None:
-            state["step"] = "up_price"
-            _up_store(chat_id, user_id, state)
-            if msg_id:
-                show_upload_price(chat_id, msg_id, state)
-            else:
-                bot.send_message(
-                    chat_id,
-                    f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP</b>\n\n"
-                    "Send the price per OTP for this file (e.g. <code>0.01</code>):",
-                    parse_mode="HTML")
-            return
-        pending["price"] = inherited
-
-    saved, price_changed = save_uploaded_file(pending, user_id)
+    saved, priced = save_uploaded_file(pending, user_id)
     state.pop("up_pending", None)
     state.pop("step", None)
     _up_store(chat_id, user_id, state)
+    if not folder:
+        show_upload_home(chat_id, msg_id)
+        return
+    price_txt = f" \u00b7 <code>${price:.4f}</code> / OTP" if price is not None else ""
     if saved:
         notice = (f"\n{pe('checkmark', chr(0x2705))} <b>Saved {saved} numbers</b> "
-                  f"to {_file_label(file_name)} at "
-                  f"<code>${_parse_price(pending.get('price')) or 0:.4f}</code> / OTP.")
-    elif price_changed:
-        notice = (f"\n{pe('checkmark', chr(0x2705))} <b>No new numbers</b> \u2014 price "
-                  f"updated to <code>${_parse_price(pending.get('price')) or 0:.4f}</code> "
-                  f"on {price_changed} existing row(s).")
+                  f"to {_file_label(file_name)}{price_txt}.")
+    elif priced:
+        notice = (f"\n{pe('checkmark', chr(0x2705))} <b>Price updated</b> to "
+                  f"<code>${price:.4f}</code> on {priced} existing rows of "
+                  f"{_file_label(file_name)}.")
     else:
         notice = (f"\n{pe('warning_yellow', chr(0x26A0))} <b>Nothing new to add</b> \u2014 "
                   f"every number in {_file_label(file_name)} is already in stock.")
@@ -4214,53 +4209,6 @@ def up_callback(call):
         show_folder_files(chat_id, msg_id, nav["folder"], page=nav.get("page", 0))
         return
 
-    if data == "up_price_folder":
-        folder = nav.get("folder")
-        if not folder:
-            show_upload_home(chat_id, msg_id)
-            return
-        state["step"] = "up_folder_price"
-        state["up_price_target"] = ["folder", folder]
-        _up_store(chat_id, user_id, state)
-        current = get_folder_price(folder)
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="danger", icon="cross"))
-        text = (f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP \u2014 "
-                f"{html_mod.escape(folder)}</b>\n\n"
-                "Current: " + (f"<code>${current:.4f}</code>" if current is not None
-                               else "<b>not set</b>") + "\n\n"
-                "Send the new price for <b>every number in this folder</b> "
-                "(e.g. <code>0.015</code>).")
-        try:
-            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
-                                  parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-        return
-
-    if data.startswith("up_price_file|"):
-        target = _up_resolve_file(call, data.split("|", 1)[1])
-        if not target:
-            return
-        state["step"] = "up_file_price"
-        state["up_price_target"] = ["file", target[0], target[1]]
-        _up_store(chat_id, user_id, state)
-        current = get_file_price(target[0], target[1])
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(ibtn("Cancel", callback_data="up_folder_open", style="danger", icon="cross"))
-        text = (f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP \u2014 "
-                f"{_file_label(target[1])}</b>\n\n"
-                "Current: " + (f"<code>${current:.4f}</code>" if current is not None
-                               else "<b>not set</b>") + "\n\n"
-                "Send the new price for the numbers in <b>this file</b> "
-                "(e.g. <code>0.015</code>).")
-        try:
-            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
-                                  parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-        return
-
     if data == "up_file_new":
         if not nav.get("folder"):
             show_upload_home(chat_id, msg_id)
@@ -4364,37 +4312,73 @@ def up_callback(call):
             bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
         return
 
-    if data == "up_price_keep_folder":
-        if not _up_pending(state).get("groups"):
+    if data == "up_price_keep":
+        pending = _up_pending(state)
+        if not pending.get("groups"):
             bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
                                       show_alert=True)
             show_upload_home(chat_id, msg_id)
             return
-        folder_price = get_folder_price(_up_pending(state).get("folder"))
-        if folder_price is None:
-            bot.answer_callback_query(call.id, "This folder has no price yet \u2014 send one.",
-                                      show_alert=True)
-            show_upload_price(chat_id, msg_id, state)
+        price = folder_price(pending.get("folder"))
+        if price is None:
+            bot.answer_callback_query(call.id, "This folder has no price yet "
+                                               "\u2014 send one.", show_alert=True)
             return
-        _up_pending(state)["price"] = folder_price
+        pending["price"] = price
         state["step"] = "up_prefix"
         _up_store(chat_id, user_id, state)
         show_upload_prefix(chat_id, msg_id, state)
         return
 
-    if data == "up_price_skip":
-        # The default-rate path is gone. Old keyboards may still carry this
-        # button, so it must not silently save a file with no price.
-        if not _up_pending(state).get("groups"):
-            bot.answer_callback_query(call.id, "Session expired \u2014 upload again.",
-                                      show_alert=True)
+    if data == "up_fprice":
+        folder = nav.get("folder")
+        if not folder:
             show_upload_home(chat_id, msg_id)
             return
-        bot.answer_callback_query(call.id, "Send the price as a message, e.g. 0.01",
-                                  show_alert=True)
-        state["step"] = "up_price"
+        state["up_price_target"] = ("folder", folder)
+        state["step"] = "up_folder_price"
         _up_store(chat_id, user_id, state)
-        show_upload_price(chat_id, msg_id, state)
+        cur = folder_price(folder)
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Cancel", callback_data="up_folder_open",
+                        style="danger", icon="cross"))
+        text = (f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP</b>\n\n"
+                f"{pe('archive', chr(0x1F4C2))} <b>Folder:</b> "
+                f"{html_mod.escape(str(folder))}\n"
+                f"{pe('dollar', chr(0x1F4B5))} <b>Current:</b> "
+                + (f"<code>${cur:.4f}</code>" if cur is not None else "<i>not set</i>")
+                + "\n\nSend the price per OTP for <b>every number in this folder</b> "
+                  "(e.g. <code>0.01</code>):")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("up_fpricef|"):
+        resolved = _up_resolve_file(call, data.split("|", 1)[1])
+        if not resolved:
+            return
+        folder, fname = resolved
+        state["up_price_target"] = ("file", folder, fname)
+        state["step"] = "up_file_price"
+        _up_store(chat_id, user_id, state)
+        cur = file_price(folder, fname)
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Cancel", callback_data="up_folder_open",
+                        style="danger", icon="cross"))
+        text = (f"{pe('dollar', chr(0x1F4B5))} <b>PRICE PER OTP</b>\n\n"
+                f"{pe('file', chr(0x1F4C4))} <b>File:</b> {_file_label(fname)}\n"
+                f"{pe('dollar', chr(0x1F4B5))} <b>Current:</b> "
+                + (f"<code>${cur:.4f}</code>" if cur is not None else "<i>not set</i>")
+                + "\n\nSend the price per OTP for <b>this file only</b> "
+                  "(e.g. <code>0.01</code>):")
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
+                                  parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
         return
 
     if data == "up_prefix_keep":
@@ -6716,7 +6700,8 @@ def up_text_steps(message):
     raw = (message.text or "").strip()
 
     if raw == "/cancel":
-        for key in ("step", "up_pending", "up_folder", "up_target", "up_delete_file"):
+        for key in ("step", "up_pending", "up_folder", "up_target", "up_delete_file",
+                    "up_price_target"):
             state.pop(key, None)
         _up_store(chat_id, user_id, state)
         bot.reply_to(message, f"{pe('cross', chr(0x274C))} Cancelled.", parse_mode="HTML")
@@ -6812,8 +6797,7 @@ def up_text_steps(message):
         price = _parse_price(raw)
         if price is None:
             bot.reply_to(message, f"{pe('cross', chr(0x274C))} Invalid price. "
-                                  "Send a number greater than 0, like <code>0.01</code>:",
-                         parse_mode="HTML")
+                                  "Send a number like <code>0.01</code>:", parse_mode="HTML")
             return
         _up_pending(state)["price"] = price
         state["step"] = "up_prefix"
@@ -6823,39 +6807,47 @@ def up_text_steps(message):
         show_upload_prefix(chat_id, None, state)
         return
 
-    if step in ("up_folder_price", "up_file_price"):
-        target = state.get("up_price_target") or []
+    if step == "up_folder_price":
         price = _parse_price(raw)
         if price is None:
             bot.reply_to(message, f"{pe('cross', chr(0x274C))} Invalid price. "
-                                  "Send a number greater than 0, like <code>0.01</code>:",
-                         parse_mode="HTML")
+                                  "Send a number like <code>0.01</code>:", parse_mode="HTML")
             return
-        if len(target) >= 2 and target[0] == "folder":
-            changed = set_folder_price(target[1], price)
-            state.pop("step", None)
-            state.pop("up_price_target", None)
-            _up_store(chat_id, user_id, state)
-            bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Price set to "
-                                  f"<code>${price:.4f}</code> on <b>{changed}</b> number row(s).",
-                         parse_mode="HTML")
-            show_folder_files(chat_id, None, target[1],
-                              notice=f"\n{pe('checkmark', chr(0x2705))} Price/OTP "
-                                     f"updated to <code>${price:.4f}</code>.")
-        elif len(target) >= 3 and target[0] == "file":
-            changed = set_file_price(target[1], target[2], price)
-            state.pop("step", None)
-            state.pop("up_price_target", None)
-            _up_store(chat_id, user_id, state)
-            bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Price set to "
-                                  f"<code>${price:.4f}</code> on <b>{changed}</b> number row(s).",
-                         parse_mode="HTML")
-            show_file_detail(chat_id, None, target[1], target[2])
-        else:
-            state.pop("step", None)
-            state.pop("up_price_target", None)
-            _up_store(chat_id, user_id, state)
+        target = state.get("up_price_target") or ()
+        folder = target[1] if len(target) > 1 else state.get("up_folder")
+        state.pop("step", None)
+        state.pop("up_price_target", None)
+        _up_store(chat_id, user_id, state)
+        if not folder:
             show_upload_home(chat_id)
+            return
+        touched = set_folder_price(folder, price)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Price per OTP set to "
+                              f"<code>${price:.4f}</code> on <b>{touched}</b> numbers in "
+                              f"<b>{html_mod.escape(str(folder))}</b>.",
+                     parse_mode="HTML")
+        show_folder_files(chat_id, None, folder)
+        return
+
+    if step == "up_file_price":
+        price = _parse_price(raw)
+        if price is None:
+            bot.reply_to(message, f"{pe('cross', chr(0x274C))} Invalid price. "
+                                  "Send a number like <code>0.01</code>:", parse_mode="HTML")
+            return
+        target = state.get("up_price_target") or ()
+        state.pop("step", None)
+        state.pop("up_price_target", None)
+        _up_store(chat_id, user_id, state)
+        if len(target) < 3:
+            show_upload_home(chat_id)
+            return
+        folder, fname = target[1], target[2]
+        touched = set_file_price(folder, fname, price)
+        bot.reply_to(message, f"{pe('checkmark', chr(0x2705))} Price per OTP set to "
+                              f"<code>${price:.4f}</code> on <b>{touched}</b> numbers of "
+                              f"{_file_label(fname)}.", parse_mode="HTML")
+        show_file_detail(chat_id, None, folder, fname)
         return
 
     if step == "up_prefix":
@@ -7051,9 +7043,6 @@ def broadcast_stock_update(country_code, app_name, number_count, numbers=None,
             total = int(number_count or 0)
             flat = list(numbers or [])
         label = (folder_name or (_country_name(country_code) if country_code else "Stock"))
-        if _parse_price(price) is None and folder_name:
-            # The folder price the admin set is what the card must advertise.
-            price = get_folder_price(folder_name)
         prefix = detect_prefix(flat)
         card = build_stock_broadcast_card(label, app_name, total, countries, price, prefix)
 
@@ -7162,8 +7151,8 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
     except Exception as e:
         logger.error(f"log_otp failed: {e}")
 
-    # Credit (combo price vs global rate, per Credit Mode) and read the new
-    # balance back, so the card below always shows the money that just landed.
+    # Credit at this number's folder/file price and read the new balance back,
+    # so the card below always shows the money that just landed.
     if user_id and str(otp or '').strip().upper() not in _NO_CODE_VALUES:
         per_otp, new_balance = credit_otp_for_user(
             user_id, number, service=service, otp=otp, service_hint=service_hint)
@@ -12079,6 +12068,8 @@ def _show_number_display(chat_id, message_id, number, country_key, app_name, ext
 
     shown_list = [_strip_cc(n, country_key) if remove_cc else f"+{n}" for n in nums]
     price = resolve_otp_price(number, app_hint=app_name)
+    price_txt = (f"<code>{float(price):.4f} $ / OTP</code>"
+                 if _positive_price(price) is not None else "<i>not set</i>")
 
     msg_text = (
         f"{pe('gift', chr(0x1F381))} <b>{html_mod.escape(str(country_name))}</b>"
@@ -12086,7 +12077,7 @@ def _show_number_display(chat_id, message_id, number, country_key, app_name, ext
         + "\u2501" * 13 + "\n"
         f"{flag} <b>Country:</b> {html_mod.escape(str(country_name))}\n"
         f"{svc} <b>Service:</b> {html_mod.escape(str(app_name))}\n"
-        f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> <code>{float(price):.4f} $ / OTP</code>\n"
+        f"{pe('dollar', chr(0x1F4B5))} <b>Price:</b> {price_txt}\n"
         f"{pe('hourglass', chr(0x23F3))} <b>Status:</b> Waiting for SMS"
     )
     if len(shown_list) > 1:
@@ -12533,7 +12524,6 @@ def _panel_already_added(panel_name):
 # ======================== GENERIC ADMIN SETTING EDIT ========================
 EDITABLE_SETTINGS = {
     # key: (label, validator)  validator: 'int', 'float', 'str'
-    'otp_price':        ('Fallback Rate (numbers with no folder price)', 'float'),
     'cooldown':         ('Cooldown (seconds)', 'int'),
     'num_per_request':  ('Numbers per request', 'int'),
     'support_link':     ('Support Link', 'str'),
@@ -12541,7 +12531,6 @@ EDITABLE_SETTINGS = {
     'bot_link':         ('Bot Link', 'str'),
     'referral_reward':  ('Referral Reward ($)', 'float'),
     'referral_otp_threshold': ('Referral OTP Threshold', 'int'),
-    'otp_price_user':   ('User OTP Price ($)', 'float'),
     'poll_interval':    ('Panel Poll Interval (seconds)', 'float'),
     'min_withdrawal':   ('Min Withdrawal ($)', 'float'),
     'max_withdrawal':   ('Max Withdrawal ($)', 'float'),
@@ -12552,7 +12541,6 @@ EDITABLE_SETTINGS = {
     'otp_card_header': ('OTP Card Header', 'str'),
     'otp_card_lang': ('OTP Card Language Tag', 'str'),
     'traffic_window_minutes': ('Traffic Window (minutes)', 'int'),
-    'credit_mode': ('Credit Mode (retired - folder price always wins)', 'str'),
     'credit_dedupe': ('Credit Dedupe (1 on / 0 off)', 'int'),
     'service_filter_on': ('Service Filter (1 on / 0 off)', 'int'),
     'default_app': ('Default App Name', 'str'),
@@ -13626,14 +13614,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         )
         return
 
-    if data == "admin_toggle_credit_mode":
-        # Retired: the folder/file price always wins. Kept so an old message
-        # with this button still lands somewhere sane.
-        set_setting('credit_mode', 'combo')
-        bot.answer_callback_query(call.id, "Folder price always applies now.",
-                                  show_alert=True)
-        data = "admin_settings"
-
     if data == "admin_toggle_service_filter":
         set_setting('service_filter_on',
                     '0' if str(get_setting('service_filter_on') or '0') == '1' else '1')
@@ -13645,8 +13625,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         rt_label = "ON" if rt_otp else "OFF"
         rt_style = "success" if rt_otp else "danger"
         markup = types.InlineKeyboardMarkup(row_width=2)
-        markup.add(ibtn(f"Fallback Rate (unlisted) (${get_otp_price():.4f})",
-                        callback_data="admin_set_otp_price", style="success", icon="dollar"))
         _sf = str(get_setting('service_filter_on') or '0') == '1'
         markup.add(ibtn(f"Service Filter [{'ON' if _sf else 'OFF'}]",
                         callback_data="admin_toggle_service_filter",
@@ -13768,18 +13746,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup = types.InlineKeyboardMarkup()
         markup.add(ibtn("Cancel", callback_data="admin_settings", style="danger", icon="back"))
         bot.edit_message_text("Send new number per request:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
-        return
-
-    if data == "admin_set_otp_price":
-        set_state(chat_id, "set_otp_price")
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="admin_settings", style="danger", icon="back"))
-        bot.edit_message_text(f"{pe('fire', '🔥')} <b>FALLBACK RATE</b>\n\n"
-                              f"{pe('dollar', '💰')} Current: <code>${get_otp_price():.4f}</code>\n\n"
-                              "Used only for numbers that have no folder price. "
-                              "Folder and file prices always win.\n\n"
-                              f"Send the new fallback rate (e.g. <code>0.01</code>):",
-                              chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
     if data == "admin_set_support":
@@ -14864,19 +14830,6 @@ def set_num_req_handler(message):
         bot.reply_to(message, f"✅ Num per request set to {val}.", parse_mode="HTML")
     except:
         bot.reply_to(message, "❌ Invalid number.", parse_mode="HTML")
-    clear_state(message)
-
-@bot.message_handler(func=lambda msg: get_state(msg) == "set_otp_price" and is_admin(msg.from_user.id))
-def set_otp_price_handler(message):
-    """FIXED: Admin adjusts the global price per OTP."""
-    try:
-        val = float(message.text.strip().replace("$", ""))
-        if val < 0:
-            raise ValueError
-        set_setting('otp_price', str(val))
-        bot.reply_to(message, f"{pe('fire', '🔥')} Price per OTP set to <b>${val:.4f}</b>", parse_mode="HTML")
-    except ValueError:
-        bot.reply_to(message, "❌ Invalid number. Send e.g. 0.01", parse_mode="HTML")
     clear_state(message)
 
 @bot.message_handler(func=lambda msg: get_state(msg) == "set_support" and is_admin(msg.from_user.id))
