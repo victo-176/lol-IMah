@@ -194,10 +194,20 @@ def _persist_db():
     pass
 
 def _get_conn():
-    """Get a SQLite connection with WAL mode for concurrent reads."""
+    """Get a SQLite connection with WAL mode for concurrent reads.
+
+    The PRAGMAs are best-effort: switching the journal mode needs a quiet
+    database, so under load (or on a synced folder) it can raise
+    "database is locked" — that used to kill every caller (and /start with
+    it). A connection that is merely slower is always better than no
+    connection at all.
+    """
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except Exception as e:
+        logger.warning(f"sqlite pragma skipped: {e}")
     return conn
 
 def get_balance(user_id):
@@ -1746,14 +1756,18 @@ def seen_otps_count():
 
 # =========================== HELPER FUNCTIONS ===========================
 def get_setting(key):
-    conn = _get_conn()
     try:
-        row = conn.execute(
-            "SELECT value FROM bot_settings WHERE key=?", (key,)
-        ).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT value FROM bot_settings WHERE key=?", (key,)
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"get_setting({key}) failed: {e}")
+        return None
 
 def set_setting(key, value):
     with _db_lock:
@@ -1773,17 +1787,23 @@ def get_all_admins():
         conn.close()
 
 def is_admin(user_id):
-    conn = _get_conn()
     try:
-        row = conn.execute(
-            "SELECT 1 FROM admins WHERE user_id=?", (user_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is not None:
-        return True
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM admins WHERE user_id=?", (user_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is not None:
+            return True
+    except Exception as e:
+        logger.warning(f"is_admin check failed: {e}")
     # Fall back to a live temporary-admin grant (e.g. via /lolmah)
-    return get_temp_admin_until(user_id) is not None
+    try:
+        return get_temp_admin_until(user_id) is not None
+    except Exception:
+        return False
 
 # ---- Temporary admin access (/lolmah) ----
 LOLMAH_DURATION = int(os.environ.get("LOLMAH_MINUTES", "5")) * 60
@@ -2002,13 +2022,18 @@ def save_user(user_id, username="", first_name="", last_name="", country_code=No
         try:
             c = conn.cursor()
             if existing:
-                username = username if username else (existing[1] or "")
-                first_name = first_name if first_name else (existing[2] or "")
-                last_name = last_name if last_name else (existing[3] or "")
-                country_code = country_code if country_code is not None else existing[4]
-                assigned_number = assigned_number if assigned_number is not None else existing[5]
-                private_combo_country = private_combo_country if private_combo_country is not None else existing[7]
-                balance = balance if balance is not None else (existing[10] if len(existing) > 10 else 0.0)
+                # Index by position only while the row is long enough: a DB
+                # restored from an older backup can have fewer columns, and a
+                # short row used to raise IndexError and abort the whole save.
+                def _col(i, default=None):
+                    return existing[i] if len(existing) > i else default
+                username = username if username else (_col(1) or "")
+                first_name = first_name if first_name else (_col(2) or "")
+                last_name = last_name if last_name else (_col(3) or "")
+                country_code = country_code if country_code is not None else _col(4)
+                assigned_number = assigned_number if assigned_number is not None else _col(5)
+                private_combo_country = private_combo_country if private_combo_country is not None else _col(7)
+                balance = balance if balance is not None else (_col(10) or 0.0)
             else:
                 if country_code is None: country_code = ""
                 if assigned_number is None: assigned_number = ""
@@ -2047,8 +2072,19 @@ def toggle_remove_cc(user_id):
     return new_val
 
 def is_banned(user_id):
-    user = get_user(user_id)
-    return user and user[6] == 1
+    """Banned flag read by column name (index 6 breaks on older schemas)."""
+    try:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT is_banned FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return bool(row and row[0] == 1)
+    except Exception as e:
+        logger.warning(f"is_banned check failed: {e}")
+        return False
 
 def ban_user(user_id):
     # FIXED: Admin can never be banned
@@ -10990,10 +11026,18 @@ def send_welcome(message):
         show_main_menu(chat_id, user_id, message.from_user.first_name)
     except Exception as e:
         logger.error(f"Error in start handler: {e}", exc_info=True)
+        # Last resort: still try to hand the user a working menu, so a single
+        # broken step never turns /start into a dead end.
+        try:
+            show_main_menu(message.chat.id, message.from_user.id, message.from_user.first_name)
+            return
+        except Exception as _menu_err:
+            logger.error(f"start fallback menu failed: {_menu_err}")
         try:
             bot.send_message(
                 message.chat.id,
-                "❌ Something went wrong starting the bot.\nTry /start again in a few seconds.",
+                "❌ Something went wrong starting the bot.\nTry /start again in a few seconds.\n"
+                f"<code>{html_mod.escape(type(e).__name__)}: {html_mod.escape(str(e)[:180])}</code>",
                 parse_mode="HTML",
             )
         except Exception:
@@ -11033,30 +11077,49 @@ def add_user(user_id, username="", first_name=""):
             save_user(user_id, username=username, first_name=first_name, balance=None)
 
 def show_main_menu(chat_id, user_id, first_name):
-    if is_banned(user_id):
-        try:
-            bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
-        except Exception:
-            pass
-        return
-    watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
+    # Nothing in here may raise: the caller (/start) turns any escape into a
+    # dead-end "something went wrong" screen. A menu without a watermark is
+    # infinitely better than no menu at all.
+    try:
+        if is_banned(user_id):
+            try:
+                bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
+            except Exception:
+                pass
+            return
+    except Exception as e:
+        logger.warning(f"show_main_menu ban check failed: {e}")
+    try:
+        watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
+    except Exception:
+        watermark = "MATRIXX PREMIUM"
     safe_name = html_mod.escape(str(first_name or "there"))
-    text = (
-        f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
-        f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
-        f"{pe('dollar', '💰')} Balance · {pe('card', '💳')} Withdraw · {pe('headphones', '🎧')} Support\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{pe('record', '🔘')} <b>{watermark}</b>"
-    )
-    markup = get_main_menu(user_id)
+    try:
+        text = (
+            f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
+            f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
+            f"{pe('dollar', '💰')} Balance · {pe('card', '💳')} Withdraw · {pe('headphones', '🎧')} Support\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"{pe('record', '🔘')} <b>{watermark}</b>"
+        )
+    except Exception as e:
+        logger.warning(f"show_main_menu text build failed: {e}")
+        text = "MATRIXX PREMIUM\nUse the menu below."
+    try:
+        markup = get_main_menu(user_id)
+    except Exception as e:
+        logger.warning(f"show_main_menu keyboard build failed: {e}")
+        markup = None
     # Layered send: rich HTML+keyboard → plain keyboard → text only
     try:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         return
     except Exception as e1:
         logger.warning(f"show_main_menu rich failed: {e1}")
+        if "keyboard" in str(e1).lower() or "button" in str(e1).lower():
+            _STYLED_KB_OK["ok"] = False
     try:
         plain_kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
         plain_kb.add("GET NUMBER", "TRAFFIC")
@@ -11093,10 +11156,29 @@ def menu_match(label):
         return True
     return _match
 
+# Telegram's Bot API has no `style`/`icon_custom_emoji_id` on reply-keyboard
+# buttons: the styled keyboard is rejected and the send falls back. Remember
+# the rejection so every /start afterwards goes straight to the plain one
+# instead of burning two failed API calls each time.
+_STYLED_KB_OK = {"ok": True}
+
+def _plain_main_menu(user_id):
+    plain = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    plain.add("GET NUMBER", "TRAFFIC")
+    plain.add("2FA ONLINE", "LEADERBOARD")
+    plain.add("STOCK INFO", "SUPPORT")
+    plain.add("TEMP EMAIL", "REFERRALS")
+    plain.add("WITHDRAW")
+    if is_admin(user_id):
+        plain.add("ADMIN PANEL")
+    return plain
+
 def get_main_menu(user_id):
     """Reply keyboard. Prefer plain labels so older clients never 400 on style/icon."""
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    if not _STYLED_KB_OK["ok"]:
+        return _plain_main_menu(user_id)
     try:
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
         markup.add(rbtn("GET NUMBER", style="primary", icon="phone"),
                    rbtn("TRAFFIC", style="success", icon="stats"))
         markup.add(rbtn("2FA ONLINE", style="danger", icon="lock"),
@@ -11111,15 +11193,7 @@ def get_main_menu(user_id):
         return markup
     except Exception as e:
         logger.warning(f"get_main_menu styled failed: {e}")
-        plain = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-        plain.add("GET NUMBER", "TRAFFIC")
-        plain.add("2FA ONLINE", "LEADERBOARD")
-        plain.add("STOCK INFO", "SUPPORT")
-        plain.add("TEMP EMAIL", "REFERRALS")
-        plain.add("WITHDRAW")
-        if is_admin(user_id):
-            plain.add("ADMIN PANEL")
-        return plain
+        return _plain_main_menu(user_id)
 
 
 def show_force_join(chat_id):
