@@ -2,7 +2,7 @@
 """
 MATRIXX PREMIUM SMS BOT – Final Fixed Version
 - /start works reliably with error handling
-- Premium emoji IDs for WhatsApp (5233354831984353090) and Togo flag (5294097669688415562)
+- Premium emoji IDs for WhatsApp (5233354831984353090) and Togo flg (5294097669688415562)
 - Number assignment message uses premium emojis in a clean layout
 - OTPs delivered to both user DM and groups
 - All previous fixes retained   
