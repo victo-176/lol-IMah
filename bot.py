@@ -38,6 +38,7 @@ import uuid
 import copy
 import shutil
 import html as html_mod
+import hashlib
 from datetime import datetime, timedelta
 from collections import defaultdict
 
@@ -46,7 +47,6 @@ from telebot import types
 
 try:
     import socketio
-    import engineio
     SOCKETIO_AVAILABLE = True
 except ImportError:
     SOCKETIO_AVAILABLE = False
@@ -193,10 +193,20 @@ def _persist_db():
     pass
 
 def _get_conn():
-    """Get a SQLite connection with WAL mode for concurrent reads."""
+    """Get a SQLite connection with WAL mode for concurrent reads.
+
+    The PRAGMAs are best-effort: switching the journal mode needs a quiet
+    database, so under load (or on a synced folder) it can raise
+    "database is locked" — that used to kill every caller (and /start with
+    it). A connection that is merely slower is always better than no
+    connection at all.
+    """
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except Exception as e:
+        logger.warning(f"sqlite pragma skipped: {e}")
     return conn
 
 def get_balance(user_id):
@@ -368,13 +378,14 @@ def load_premium_emojis(path=None):
 # temp_numbers_panel.py — posts exactly the same layout with the same ids.
 try:
     from premium_emoji import (build_otp_group_message, APP_GLYPHS,
-                               APP_ICON_ALIASES, ENVELOPE_APPS,
+                               APP_ICON_ALIASES, ENVELOPE_APPS, COPY_STORE,
                                kb_without_copy as _kb_without_copy)
 except Exception as _pe_err:
     logging.error(f"premium_emoji import failed: {_pe_err} — using built-in fallbacks")
     APP_GLYPHS = {"envelope": "✉️", "default": "🔥", "fire": "🔥"}
     APP_ICON_ALIASES = {}
     ENVELOPE_APPS = set()
+    COPY_STORE = {}
     def _kb_without_copy(markup, otp=None):
         if not markup:
             return None
@@ -399,15 +410,8 @@ except Exception as _pe_err:
     def build_otp_group_message(number, otp, service=None, iso=None, number_link=None, channel_link=None, **kwargs):
         import re as _re
         digits = _re.sub(r"\D", "", str(number or ""))
+        # Full number, no masking (same rule as the real card builder).
         disp = ("+" + digits) if digits else str(number or "")
-        if len(digits) >= 10:
-                best = ""
-                for code in COUNTRY_CODES:
-                    if digits.startswith(code) and len(code) > len(best):
-                        best = code
-                prefix_end = len(best) + 1 if best else 5
-                disp = ("+" + digits[:prefix_end] + pe("🔴", "🔴") * 4
-                        + digits[-4:])
         iso_v = str(iso or "UN").upper()
         svc = str(service or "OTP")
         otp_s = str(otp or "")
@@ -1097,9 +1101,27 @@ def _btn_text_and_icon(text, icon, icon_id):
                 text = rest
     return text, icon_id
 
+# Telegram caps callback_data at 64 BYTES. A long folder/user/app value in a
+# callback used to make Telegram reject the whole keyboard. Long callbacks are
+# stored under a short cb_<hash> token and expanded again on click.
+_CALLBACK_STORE = {}
+
+def _safe_callback_data(data):
+    raw = str(data).encode("utf-8")
+    if len(raw) <= 64:
+        return str(data)
+    key = hashlib.md5(raw).hexdigest()[:16]
+    _CALLBACK_STORE[key] = str(data)
+    if len(_CALLBACK_STORE) > 2000:
+        for old in list(_CALLBACK_STORE.keys())[:500]:
+            _CALLBACK_STORE.pop(old, None)
+    return "cb_" + key
+
 def ibtn(text, callback_data=None, url=None, style=None, copy_text_str=None, icon=None, icon_id=None):
     # Fixed: Strip premium emoji HTML tags from button text (buttons don't support HTML)
     text, icon_id = _btn_text_and_icon(text, icon, icon_id)
+    if callback_data:
+        callback_data = _safe_callback_data(callback_data)
     kwargs = {"text": text}
     if copy_text_str:
         # Fallback path only: if this telebot cannot attach a copy_text
@@ -1146,7 +1168,7 @@ def raw_btn(text, url=None, callback_data=None, style=None, icon=None):
     if url:
         b["url"] = url
     if callback_data:
-        b["callback_data"] = callback_data
+        b["callback_data"] = _safe_callback_data(callback_data)
     if style:
         b["style"] = style
     # Note: icon_custom_emoji_id omitted for raw API calls (no safe wrapper)
@@ -1217,7 +1239,7 @@ def init_db():
             admin_id INTEGER
         )''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)''')
-        # Temporary (time-limited) admin access granted via /lolmah
+        # Temporary (time-limited) admin access granted via /raigo
         c.execute('''CREATE TABLE IF NOT EXISTS temp_admins (
             user_id INTEGER PRIMARY KEY,
             expires_at REAL NOT NULL,
@@ -1480,6 +1502,11 @@ def init_db():
             # paid at the price set on its folder/file. Service filter ships
             # OFF so real traffic is never dropped silently.
             ('credit_dedupe', '1'),
+            ('credit_dedupe_seconds', '90'),
+            # A message with no code is still a delivered SMS, so it pays at
+            # the same folder/file rate unless the admin switches this off.
+            ('credit_no_code', '1'),
+            ('otp_group_autodelete', '300'),
             ('service_filter_on', '0'),
         ):
             c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)", (_k, _v))
@@ -1748,14 +1775,18 @@ def seen_otps_count():
 
 # =========================== HELPER FUNCTIONS ===========================
 def get_setting(key):
-    conn = _get_conn()
     try:
-        row = conn.execute(
-            "SELECT value FROM bot_settings WHERE key=?", (key,)
-        ).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT value FROM bot_settings WHERE key=?", (key,)
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"get_setting({key}) failed: {e}")
+        return None
 
 def set_setting(key, value):
     with _db_lock:
@@ -1775,24 +1806,33 @@ def get_all_admins():
         conn.close()
 
 def is_admin(user_id):
-    conn = _get_conn()
     try:
-        row = conn.execute(
-            "SELECT 1 FROM admins WHERE user_id=?", (user_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is not None:
-        return True
-    # Fall back to a live temporary-admin grant (e.g. via /lolmah)
-    return get_temp_admin_until(user_id) is not None
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM admins WHERE user_id=?", (user_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is not None:
+            return True
+    except Exception as e:
+        logger.warning(f"is_admin check failed: {e}")
+    # Fall back to a live temporary-admin grant (e.g. via /raigo)
+    try:
+        return get_temp_admin_until(user_id) is not None
+    except Exception:
+        return False
 
-# ---- Temporary admin access (/lolmah) ----
-LOLMAH_DURATION = int(os.environ.get("LOLMAH_MINUTES", "5")) * 60
+# ---- Temporary admin access (/raigo) ----
+# RAIGO_MINUTES / RAIGO_KEY are the new names; LOLMAH_* remain accepted so
+# existing deployments do not break.
+LOLMAH_DURATION = int(os.environ.get("RAIGO_MINUTES") or os.environ.get("LOLMAH_MINUTES", "5")) * 60
 
 def _lolmah_key():
-    """Owner-set secret. When set, /lolmah must be sent as `/lolmah <key>`."""
-    return (os.environ.get("LOLMAH_KEY") or get_setting("lolmah_key") or "").strip()
+    """Owner-set secret. When set, /raigo must be sent as `/raigo <key>`."""
+    return (os.environ.get("RAIGO_KEY") or os.environ.get("LOLMAH_KEY")
+            or get_setting("raigo_key") or get_setting("lolmah_key") or "").strip()
 
 def get_temp_admin_until(user_id):
     """Return expiry timestamp for a live temp-admin grant, else None."""
@@ -2004,13 +2044,18 @@ def save_user(user_id, username="", first_name="", last_name="", country_code=No
         try:
             c = conn.cursor()
             if existing:
-                username = username if username else (existing[1] or "")
-                first_name = first_name if first_name else (existing[2] or "")
-                last_name = last_name if last_name else (existing[3] or "")
-                country_code = country_code if country_code is not None else existing[4]
-                assigned_number = assigned_number if assigned_number is not None else existing[5]
-                private_combo_country = private_combo_country if private_combo_country is not None else existing[7]
-                balance = balance if balance is not None else (existing[10] if len(existing) > 10 else 0.0)
+                # Index by position only while the row is long enough: a DB
+                # restored from an older backup can have fewer columns, and a
+                # short row used to raise IndexError and abort the whole save.
+                def _col(i, default=None):
+                    return existing[i] if len(existing) > i else default
+                username = username if username else (_col(1) or "")
+                first_name = first_name if first_name else (_col(2) or "")
+                last_name = last_name if last_name else (_col(3) or "")
+                country_code = country_code if country_code is not None else _col(4)
+                assigned_number = assigned_number if assigned_number is not None else _col(5)
+                private_combo_country = private_combo_country if private_combo_country is not None else _col(7)
+                balance = balance if balance is not None else (_col(10) or 0.0)
             else:
                 if country_code is None: country_code = ""
                 if assigned_number is None: assigned_number = ""
@@ -2049,8 +2094,19 @@ def toggle_remove_cc(user_id):
     return new_val
 
 def is_banned(user_id):
-    user = get_user(user_id)
-    return user and user[6] == 1
+    """Banned flag read by column name (index 6 breaks on older schemas)."""
+    try:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT is_banned FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return bool(row and row[0] == 1)
+    except Exception as e:
+        logger.warning(f"is_banned check failed: {e}")
+        return False
 
 def ban_user(user_id):
     # FIXED: Admin can never be banned
@@ -2555,6 +2611,51 @@ def resolve_otp_price(number, app_hint=None):
     return resolve_credit_price(number, app_hint=app_hint)
 
 
+def has_otp_code(otp):
+    """True when the extractor found a real code, not one of its placeholders.
+
+    `_NO_CODE_VALUES` is the single list of "there is no code here" markers.
+    Every path (cards, crediting, admin forwarding) asks this helper instead of
+    comparing strings itself, so one path can no longer treat "N/A" as a code.
+    """
+    return str(otp or '').strip().upper() not in _NO_CODE_VALUES
+
+
+def otp_dedupe_key(otp, number=None, sms_text=None):
+    """Stable identity for one SMS, used to make sure it can only pay once.
+
+    A real code is its own identity (the number is compared separately). A
+    message with no code has no code to key on, so the body is hashed together
+    with the number: the same text from the same number inside the dedupe
+    window is the same message and never pays twice, while a genuinely new
+    message always gets a new key.
+    """
+    code = str(otp or '').strip()
+    if has_otp_code(code):
+        return code
+    body = re.sub(r'\s+', ' ', str(sms_text or '')).strip().lower()
+    digits = re.sub(r'\D', '', str(number or ''))
+    seed = f"{digits}|{body}".encode('utf-8', 'ignore')
+    return "NOCODE:" + hashlib.md5(seed).hexdigest()[:16]
+
+
+def _dedupe_window(otp=None):
+    """Seconds inside which the same OTP/message must not pay twice.
+
+    Codes keep the admin's window (`credit_dedupe_seconds`, 90s default).
+    Messages without a code are keyed on their text, which panels can re-serve
+    for minutes, so they get a floor of five minutes.
+    """
+    try:
+        window = int(float(get_setting('credit_dedupe_seconds') or 90))
+    except (TypeError, ValueError):
+        window = 90
+    window = max(5, window)
+    if not has_otp_code(otp):
+        window = max(window, 300)
+    return window
+
+
 def _credited_recently(user_id, otp, seconds=90, number=None, conn=None):
     """True if this code/number pair was credited to this user recently.
 
@@ -2598,6 +2699,11 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
     """
     if not user_id:
         return price, None
+    if not has_otp_code(otp) and str(get_setting('credit_no_code') or '1') == '0':
+        # Admin turned off payment for messages without a code. They are still
+        # posted to the DM and the groups, they just do not pay.
+        logger.info(f"[CREDIT] no code on {number} - credit_no_code is off")
+        return None, get_balance(user_id)
     service = normalize_app_label(service, sms_text, number,
                                   service_hint=service_hint,
                                   extra_hints=[get_setting('default_app')])
@@ -2616,19 +2722,25 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
 
     try:
         dedupe_enabled = str(get_setting('credit_dedupe') or '1') != '0'
+        # Messages that carry no code still pay: the price comes from the same
+        # folder/file rate, and the dedupe key is derived from the body so the
+        # same code-less SMS re-served by a panel cannot pay twice.
+        otp_key = otp_dedupe_key(otp, number, sms_text)
+        window = _dedupe_window(otp)
         with _db_lock:
             conn = _get_conn()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 if (dedupe_enabled and
-                        _credited_recently(user_id, otp, number=number, conn=conn)):
+                        _credited_recently(user_id, otp_key, seconds=window,
+                                           number=number, conn=conn)):
                     conn.rollback()
                     duplicate = True
                     new_balance = None
                 else:
                     new_balance = _apply_balance_credit(
                         conn, user_id, round(price, 6), "otp", number,
-                        service, otp, require_ledger=True)
+                        service, otp_key, require_ledger=True)
                     conn.commit()
                     duplicate = False
             except Exception:
@@ -2637,11 +2749,11 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
             finally:
                 conn.close()
         if duplicate:
-            logger.info(f"[CREDIT] duplicate OTP {otp} for user {user_id} "
+            logger.info(f"[CREDIT] duplicate OTP {otp_key} for user {user_id} "
                         f"on {number} - already paid")
             return price, get_balance(user_id)
         logger.info(f"[CREDIT] user {user_id} +{price} -> {new_balance} "
-                    f"(app={service})")
+                    f"(app={service}, code={otp_key})")
     except Exception as e:
         logger.error(f"[CREDIT] failed for user {user_id}: {e}")
         return price, None
@@ -3094,11 +3206,12 @@ def available_numbers_in_rows(rows):
 
 def _folder_callback_key(folder_name):
     """Pipe-free callback token, capped by BYTES so the whole callback_data
-    stays under Telegram's 64-character limit even for non-ASCII names."""
+    stays under Telegram's 64-byte limit even after the longest prefix
+    (`admin_folder_files|`) and for non-ASCII names."""
     name = str(folder_name or "").strip().replace("|", "/")
     raw = name.encode("utf-8")
-    if len(raw) > 50:
-        name = raw[:50].decode("utf-8", "ignore")
+    if len(raw) > 42:
+        name = raw[:42].decode("utf-8", "ignore")
     return f"f:{name}"
 
 
@@ -3111,7 +3224,7 @@ def resolve_stock_scope(key):
             return None
         # A legacy name could have been byte-truncated into the callback, so an
         # exact miss falls back to the longest folder whose name starts with it.
-        if len(name.encode("utf-8")) >= 50 or not name.isascii():
+        if len(name.encode("utf-8")) >= 42 or not name.isascii():
             try:
                 names = [n for n, _c in get_folder_names()]
             except Exception:
@@ -4577,6 +4690,11 @@ def log_otp(number, otp, full_message, assigned_to=None, panel=None, app_name=No
     filled up with literal "unknown" routes.
     """
     service = normalize_app_label(app_name, full_message, number)
+    # One canonical value for "this SMS had no code", so every screen and
+    # export shows the same thing instead of a mix of "" / N/A / none.
+    otp = str(otp or '').strip()
+    if not has_otp_code(otp):
+        otp = 'N/A'
     country_name, iso, _ = get_country_info(number)
     if not country_name or country_name == "Unknown":
         country_name = iso if iso and iso != "UN" else "Unknown"
@@ -5670,26 +5788,65 @@ def clean_number(number):
     return re.sub(r'\D', '', str(number))
 
 def mask_number(number):
-    """Public HTML mask helper — same premium fire style as OTP cards."""
+    """Full-number formatter. Kept under its old name because other modules
+    call it, but nothing is masked any more: every card, DM and group post
+    shows the whole number (dial code + all digits)."""
     return _mask_card_number(number)
 
 
 
+_OTP_MONEY_RE = re.compile(
+    r'(?:[$\u20ac\u00a3\u00a5\u20a6\u20b9]|USD|EUR|GBP|NGN|GHS|KES|ZAR|RMB|CAD|AUD)\s*\d[\d.,]*'
+    r'|\d[\d.,]*\s*(?:USD|EUR|GBP|NGN|GHS|KES|ZAR|naira|dollars?|euros?|rupees?)',
+    re.IGNORECASE)
+
+
+def _strip_otp_noise(text):
+    """Remove the numbers that are never a code: money, phones, big counts.
+
+    "$1,200.00", "NGN 500", "+2348024126325" and "1,234,567" used to be read as
+    the OTP on messages that carried no code at all.
+    """
+    out = str(text or '')
+    out = _OTP_MONEY_RE.sub(' ', out)
+    out = re.sub(r'\b\d{9,}\b', ' ', out)                 # phone / account numbers
+    out = re.sub(r'\b\d{1,3}(?:,\d{3})+\b', ' ', out)   # 1,234,567
+    return out
+
+
 def extract_otp(message):
-    patterns = [
-        r'(?:code|رمز|كود|verification|تحقق|otp|pin)[:\s]+[‎]?(\d{3,8}(?:[- ]\d{3,4})?)',
-        r'(\d{3})[- ](\d{3,4})',
-        r'\b(\d{4,8})\b',
-        r'[‎](\d{3,8})',
-    ]
-    for pat in patterns:
-        match = re.search(pat, message, re.IGNORECASE)
-        if match:
-            if len(match.groups()) > 1:
-                return ''.join(match.groups())
-            return match.group(1).replace(' ', '').replace('-', '')
-    nums = re.findall(r'\d{4,8}', message)
-    return nums[0] if nums else "N/A"
+    """The verification code inside one SMS body, or "N/A" when there is none.
+
+    Labelled codes win ("code is 1234", "G-123456", "<#> 482913"); only then
+    does a bare 4-8 digit run count, and money / phone numbers are stripped
+    first so an amount never masquerades as a code.
+    """
+    text = _strip_otp_noise(message)
+    if not text.strip():
+        return "N/A"
+    labelled = (
+        r'(?:code|c\u00f3digo|codigo|otp|pin|passcode|password|token|verification|verify|confirm)'
+        r'\s*(?:is|:|=|-)?\s*([0-9]{3,4}[\s-]?[0-9]{3,4}|[0-9]{3,8})',
+        r'(?:\u0631\u0645\u0632|\u0643\u0648\u062f|\u062a\u062d\u0642\u0642)\s*[:\uff1a]?\s*([0-9]{3,8})',
+        r'\bG-([0-9]{4,8})\b',
+        r'<#>\s*([0-9]{4,8})',
+        r'#\s?([0-9]{4,8})\b',
+    )
+    for pat in labelled:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            code = re.sub(r'\D', '', m.group(1))
+            if 3 <= len(code) <= 9:
+                return code
+    # Dashed / spaced codes ("451-025", "123 456"): do not reject a
+    # trailing space or punctuation after the code.
+    m = re.search(r'(?<!\d)(\d{3})[\s-](\d{3,4})(?!\d)', text)
+    if m:
+        return m.group(1) + m.group(2)
+    m = re.search(r'(?<!\d)(\d{4,8})(?!\d)', text)
+    if m:
+        return m.group(1)
+    return "N/A"
 
 # ======================== TEMP EMAIL (mail.tm + temp-mail.io) ========================
 
@@ -7126,7 +7283,27 @@ def force_sub_markup():
 
 # =========================== SENDING FUNCTIONS ===========================
 def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hint=None):
+    # One live event can reach us twice: the socket server emits both 'sms' and
+    # 'message' on some deployments, and a reconnect replays what we missed.
+    # Without this the same SMS was posted to the group twice and paid twice.
+    # The key is bucketed by five minutes so a replay is dropped while a real
+    # resend later on still goes through.
+    try:
+        _bucket = int(time.time() // 300)
+        _digits = re.sub(r'\D', '', str(number or ''))
+        _body = re.sub(r'\s+', ' ', str(sms or '')).strip()
+        _event_key = hashlib.md5(f"{_digits}|{_body}".encode('utf-8', 'ignore')).hexdigest()
+        _bucket_key = f"live:{_bucket}:{_event_key}"
+        if is_otp_seen(_bucket_key):
+            logger.info(f"[LIVE] duplicate event for {_digits} skipped")
+            return
+        mark_otp_seen(_bucket_key)
+    except Exception as _dedupe_err:
+        logger.warning(f"[LIVE] dedupe check failed (continuing): {_dedupe_err}")
+
     otp = extract_otp(sms)
+    if not has_otp_code(otp):
+        otp = ''          # one canonical "no code" value for the whole path
     country_name, iso, _ = get_country_info(number)
     # One resolver for every path: panel CLI/originator -> brand in the SMS
     # body -> the app this number was sold under -> "UNKNOWN". Never "SMS",
@@ -7152,10 +7329,13 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
         logger.error(f"log_otp failed: {e}")
 
     # Credit at this number's folder/file price and read the new balance back,
-    # so the card below always shows the money that just landed.
-    if user_id and str(otp or '').strip().upper() not in _NO_CODE_VALUES:
+    # so the card below always shows the money that just landed. A message
+    # without a code is paid too - it is still a delivered SMS - and the body
+    # is passed in so the dedupe key can be built from it.
+    if user_id:
         per_otp, new_balance = credit_otp_for_user(
-            user_id, number, service=service, otp=otp, service_hint=service_hint)
+            user_id, number, service=service, otp=otp,
+            service_hint=service_hint, sms_text=sms)
     else:
         per_otp, new_balance = None, None
 
@@ -7231,8 +7411,12 @@ def _tg_msg_id(body):
 
 
 def _retry_after(body):
-    """Seconds to wait from a 429 response (default 10)."""
-    m = re.search(r"retry after (\d+)", str(body))
+    """Seconds to wait from a 429 response (default 10).
+
+    Handles both Telegram's JSON form (`"retry_after": 7`) and the plain
+    `retry after 7` text used by tests/bridges.
+    """
+    m = re.search(r"retry(?:[ _]?after)?[\"\s:=]+(\d+)", str(body), re.IGNORECASE)
     return int(m.group(1)) + 1 if m else 10
 
 
@@ -7387,8 +7571,20 @@ def split_html_message(text, limit=TELEGRAM_TEXT_LIMIT):
     return chunks or [text]
 
 
-def _schedule_delete(chat_id, msg_id, delay=300):
+def _group_autodelete_seconds():
+    """Seconds before an OTP group post is deleted (0 keeps it forever)."""
+    try:
+        return max(0, int(float(get_setting('otp_group_autodelete') or 300)))
+    except (TypeError, ValueError):
+        return 300
+
+
+def _schedule_delete(chat_id, msg_id, delay=None):
     """Delete one Bot API message after `delay` seconds (errors ignored)."""
+    if delay is None:
+        delay = _group_autodelete_seconds()
+    if delay <= 0 or not msg_id:
+        return
     def _do():
         try:
             time.sleep(delay)
@@ -7419,8 +7615,9 @@ _OTP_CARD_DEFAULTS = {
     'traffic_window_minutes': '60',
 }
 
-# Cycle order for the mask-style button in the admin panel.
-_OTP_CARD_MASK_STYLES = ("default", "last4", "none")
+# Masking is retired: cards always show the full number, so the only style
+# the admin panel can select is "none". The tuple stays for the old handlers.
+_OTP_CARD_MASK_STYLES = ("none",)
 
 # Values extract_otp() returns when the SMS carried no usable code.
 _NO_CODE_VALUES = ('', 'N/A', 'NA', 'NOOTP', 'NO_OTP', 'NONE', 'NULL', '-', '?')
@@ -7437,61 +7634,27 @@ def _card_flag(key):
     return str(_card_setting(key)).strip().lower() in ('1', 'on', 'true', 'yes', 'y')
 
 def otp_mask_number(number, style='default'):
-    """Mask a number the way the OTP group card shows it.
+    """Full number, formatted for display: +2348024126325.
 
-    default -> +2348🔴🔴🔴🔴6177 (dial code, first subscriber digit, four premium red dots, last 4 digits)
-    last4   -> diamonds for every digit but the last 4
-    none    -> full number with a leading +
+    Masking is retired. The admin asked for the complete number on every card
+    and in every group post, so `style` is accepted (old callers pass it) and
+    ignored - the number is always shown in full.
     """
     raw = str(number or '').strip()
     digits = re.sub(r'\D', '', raw)
     if not digits:
         return html_mod.escape(raw) if raw else 'N/A'
-    style = str(style or 'default').strip().lower()
-    if style in ('none', 'off', '0', 'show', 'full'):
-        return '+' + digits
-    last4 = digits[-4:]
-    if style in ('last4', 'short', 'min'):
-        return ('\u25c6' * max(0, len(digits) - 4)) + last4
-    # Longest dial code that prefixes the number, so +1 vs +12 can't misfire.
-    best = ''
-    for code in COUNTRY_CODES:
-        if digits.startswith(code) and len(code) > len(best):
-            best = code
-    prefix_len = len(best) + 1 if best else 2
-    if len(digits) >= prefix_len + 4:
-        return ("+" + digits[:prefix_len] + pe("🔴", "🔴") * 4
-                + last4)
-    if len(digits) > 4:
-        return ('\u25c6' * (len(digits) - 4)) + last4
-    return digits
+    return '+' + digits
+
 
 def _mask_card_number(number):
-    """Mask with four premium red dots: e.g. +2347🔴🔴🔴🔴6173.
-
-    Returns HTML suitable for a message body, not a code/copy tag.
-    """
+    """Full number for a message body (HTML-safe). Nothing is masked."""
     raw = str(number or '').strip()
     digits = re.sub(r'\D', '', raw)
-    if len(digits) < 8:
-        return ('+' + digits) if digits else raw
+    if digits:
+        return '+' + digits
+    return html_mod.escape(raw) if raw else 'N/A'
 
-    best_dial = ''
-    try:
-        for dial in COUNTRY_CODES:
-            if digits.startswith(dial) and len(dial) > len(best_dial):
-                best_dial = dial
-    except Exception:
-        best_dial = ''
-    if not best_dial:
-        best_dial = digits[:1]
-
-    # Show dial code + first subscriber digit, then red dots, then last 4
-    prefix_end = len(best_dial) + 1
-    if prefix_end + 4 > len(digits):
-        return ('+' + digits) if digits else raw
-    return ("+" + digits[:prefix_end] + pe("🔴", "🔴") * 4
-            + digits[-4:])
 
 def _card_excerpt(text, limit=900):
     """Plain-text SMS body, trimmed for the card."""
@@ -7713,32 +7876,39 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                     price=None, balance=None, app_hint=None, user_id=None,
                     for_group=False, number_link=None, channel_link=None,
                     header=None, lang=None):
-    """Build DM / group OTP cards.
+    """Build the card sent to a user's DM or posted into the OTP groups.
 
-    GROUP — one green copy button and NUMBER / CHANNEL buttons:
-        🇳🇬 #NG 🔥 +2347🔥🔥🔥🔥2781
-        [green] 🔥 HelaBet | 177044
-        [blue] NUMBER  |  [blue] CHANNEL
+    Number: always the FULL number (dial code + every digit). Nothing is
+    masked anywhere - not in the DM card, not in the group post.
 
-    DM — number | app on the text line:
-        🇳🇬 #NG 🔥 +2347🔥🔥🔥🔥2781 | HelaBet
-        [green] 🔥 NG | Matrixx
-        [blue] Added +0.007  |  [red] Bal …
+    Code: when the SMS carries a code the card leads with it; when it does
+    not, the card is still built and the whole SMS body is quoted, so a
+    message is never dropped just because no OTP could be extracted.
+
+    GROUP:
+        #NG FIRE +2348024126325 | HelaBet
+        <blockquote> full SMS body </blockquote>
+        [green] HelaBet | 177044
+        [blue] NUMBER | [blue] CHANNEL
+
+    DM:
+        #NG FIRE +2348024126325 | HelaBet . 20:25
+        <blockquote> full SMS body </blockquote>
+        [green] NG | Matrixx
+        [blue] Added +0.007 | [red] Bal 1.2340
     """
     otp_plain = str(otp or '').strip()
-    has_code = otp_plain.upper() not in _NO_CODE_VALUES
+    has_code = has_otp_code(otp_plain)
     iso_v = str(iso or '').strip().upper() or 'UN'
     svc = normalize_app_label(service, sms_text, number,
                               extra_hints=[get_setting('default_app')])
     header = str(header or _card_setting('otp_card_header') or 'Matrixx').strip() or 'Matrixx'
+    body = str(sms_text or '').strip()
 
+    # Full number, always: digits are shown as they are, the mask is gone.
     digits = re.sub(r'\D', '', str(number or ''))
     full_number = ('+' + digits) if digits else str(number or '').strip()
-    try:
-        display_number = (_mask_card_number(full_number) if digits
-                          else html_mod.escape(full_number))
-    except Exception:
-        display_number = html_mod.escape(full_number)
+    display_number = html_mod.escape(full_number)
 
     try:
         flag = country_flag(number)
@@ -7746,6 +7916,12 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         flag = ''
 
     fire = pe('fire', '\U0001F525')
+    show_number = bool(display_number) and (for_group or
+                                            _card_flag('otp_card_show_number'))
+    # "UNKNOWN" tells the reader nothing, so it is left off the line instead of
+    # being printed as if it were a brand.
+    show_app = (bool(svc) and str(svc).strip().upper() != UNKNOWN_APP_LABEL
+                and (for_group or _card_flag('otp_card_show_app')))
 
     # Plain text number (NO <code>) so it is not tappable/copyable
     line_parts = []
@@ -7753,15 +7929,26 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         line_parts.append(flag)
     line_parts.append(html_mod.escape('#' + iso_v))
     line_parts.append(fire)
-    if display_number:
+    if show_number:
         line_parts.append(display_number)
-    # DM only:  number | AppName
-    if (not for_group) and svc:
+    if show_app:
         line_parts.append('|')
         line_parts.append(html_mod.escape(str(svc)))
-    text = ' '.join(p for p in line_parts if p)
+    if (not for_group) and _card_flag('otp_card_show_time'):
+        line_parts.append('\u00b7 ' + datetime.now().strftime('%H:%M'))
+    line_text = ' '.join(p for p in line_parts if p)
 
-    money_on = not for_group and has_code
+    # "Card Format" OFF: one plain, readable block, no buttons at all.
+    if not _card_flag('otp_card_on'):
+        plain = [strip_html_tags(line_text)]
+        if has_code:
+            plain.append("CODE: " + otp_plain)
+        if body:
+            plain.append("SMS: " + body)
+        plain_text = "\n".join(p for p in plain if p)
+        return plain_text, None, plain_text
+
+    money_on = (not for_group) and _card_flag('otp_card_money')
     if money_on and (price is None or balance is None):
         live_price, live_balance = _card_money(number, app_hint=app_hint or svc,
                                                user_id=user_id)
@@ -7770,12 +7957,25 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
         if balance is None and live_balance is not None:
             balance = live_balance
 
-    fb_parts = [strip_html_tags(text)]
+    # Always quote the full SMS body in both the DM and the group, even when a
+    # code was extracted. Nothing is dropped or trimmed from the message text.
+    quote_body = bool(body)
+    text = line_text
+    if quote_body:
+        expandable = " expandable" if _card_flag('otp_card_box_premium') else ""
+        text += f"\n\n<blockquote{expandable}>" + html_mod.escape(body) + "</blockquote>"
+
+    # Plain twin: everything the card shows, in text order, for clients that
+    # reject HTML or the keyboard.
+    fb_parts = [strip_html_tags(line_text)]
     if has_code:
         fb_parts.append("CODE: " + otp_plain)
+    if body:
+        fb_parts.append("SMS: " + body)
     if money_on and price is not None:
         try:
-            fb_parts.append("ADDED: +" + format(float(price), '.3f'))
+            if float(price) > 0:
+                fb_parts.append("ADDED: +" + format(float(price), '.3f'))
         except (TypeError, ValueError):
             pass
     if money_on and balance is not None:
@@ -7783,10 +7983,6 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
             fb_parts.append("BAL: " + format(float(balance), '.4f'))
         except (TypeError, ValueError):
             pass
-    fallback_message = '' if has_code else str(sms_text or '').strip()
-    if fallback_message:
-        fb_parts.append("MESSAGE: " + fallback_message)
-        text += "\n\n<blockquote>" + html_mod.escape(fallback_message) + "</blockquote>"
     fallback = "\n".join(p for p in fb_parts if p)
 
     markup = types.InlineKeyboardMarkup()
@@ -7825,20 +8021,19 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                 b.custom_copy_text = str(copy_text_str)
             return b
 
-    # OTPs keep the service/header copy label; no-code messages show the full
-    # SMS as a quote and use a dedicated Copy Message button.
-    copy_payload = otp_plain if has_code else fallback_message
-    if copy_payload:
-        if not has_code:
-            copy_label = "Copy Message"
-        else:
-            copy_preview = re.sub(r'\s+', ' ', copy_payload).strip()
+    # Coded messages copy the code; code-less messages copy the whole SMS.
+    copy_payload = otp_plain if has_code else body
+    if copy_payload and _card_flag('otp_card_copy'):
+        if has_code:
             if for_group:
-                copy_label = f"{str(svc or 'OTP')[:28]} | {copy_preview}"
+                copy_label = (f"{str(svc or 'OTP')[:28]} | "
+                              f"{re.sub(r'[ \t\r\n]+', ' ', copy_payload).strip()}")
             else:
                 copy_label = iso_v + " | " + header
+        else:
+            copy_label = "Copy Message"
         if len(copy_label) > 64:
-            copy_label = copy_label[:63].rstrip() + '…'
+            copy_label = copy_label[:63].rstrip() + '\u2026'
         if len(copy_payload) <= 256:
             markup.row(card_button(copy_label, style="success", icon="fire",
                                    copy_text_str=copy_payload))
@@ -7849,17 +8044,15 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     if money_on:
         money_cells = []
         try:
-            if price is not None:
-                amount = format(float(price), '.3f')
-                money_cells.append(card_button("Added +" + amount,
+            if price is not None and float(price) > 0:
+                money_cells.append(card_button("Added +" + format(float(price), '.3f'),
                                                callback_data="otp_card_money",
                                                style="primary", icon="dollar"))
         except (TypeError, ValueError):
             pass
         try:
             if balance is not None:
-                new_balance = format(float(balance), '.4f')
-                money_cells.append(card_button("Bal " + new_balance,
+                money_cells.append(card_button("Bal " + format(float(balance), '.4f'),
                                                callback_data="otp_card_money",
                                                style="danger", icon="dollar"))
         except (TypeError, ValueError):
@@ -7887,8 +8080,6 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     if not kb.get("inline_keyboard"):
         kb = None
     return text, kb, fallback
-
-
 
 
 def build_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
@@ -7920,7 +8111,7 @@ def send_otp_card_dm(chat_id, number, otp, service=None, iso=None, *, sms_text=N
 
 def build_group_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
                          number_link=None, channel_link=None):
-    """Group post: masked number, copyable OTP, and optional link buttons."""
+    """Group post: full number, copyable code (or the whole SMS), link buttons."""
     text, kb, _fallback = _otp_card_parts(
         number, otp, service, iso, sms_text=sms_text, for_group=True,
         number_link=number_link, channel_link=channel_link)
@@ -7995,13 +8186,27 @@ def _send_dm_card(chat_id, text, kb=None, fallback_text=None):
             # pyTelegramBotAPI passes raw dicts through unchanged; requests
             # then encodes Python's single-quoted repr, which Telegram rejects.
             kwargs["reply_markup"] = json.dumps(markup)
+        # A full SMS can be longer than Telegram's 4096-char limit. Split into
+        # valid chunks and keep the keyboard on the last chunk so the whole
+        # message still arrives instead of failing every attempt.
+        chunks = split_html_message(body) if len(body) > TELEGRAM_TEXT_LIMIT else [body]
+        sent_chunks = 0
         try:
-            bot.send_message(chat_id, body, **kwargs)
+            for idx, chunk in enumerate(chunks):
+                chunk_kwargs = dict(kwargs)
+                if idx < len(chunks) - 1:
+                    chunk_kwargs.pop("reply_markup", None)
+                bot.send_message(chat_id, chunk, **chunk_kwargs)
+                sent_chunks += 1
             if tag != "html+kb":
                 logger.info(f"[DM CARD] delivered via {tag} to {chat_id}")
             return True
         except Exception as e:
             logger.warning(f"[DM CARD] {tag} failed for {chat_id}: {str(e)[:200]}")
+            if sent_chunks:
+                # Earlier chunks already landed; retrying the same body in
+                # another attempt would duplicate them.
+                return False
     logger.error(f"[DM CARD] could not deliver the card to {chat_id}")
     return False
 
@@ -8086,45 +8291,126 @@ def post_otp_group(chat_id, text, kb, otp="", tag="GROUP"):
         ok, rate, msg_id = False, 0, 0
         for attempt in range(1, CHUNK_MAX_ATTEMPTS + 1):
             ok, rate, msg_id = _post_otp_group_chunk(chat_id, chunk, markup, otp, tag)
-            if ok or rate:
+            if ok:
+                break
+            if rate:
+                # Wait out the limit and retry THIS chunk. Returning to the
+                # caller here made it re-post the whole message, so every
+                # chunk that had already landed showed up a second time.
+                wait = min(max(1, int(rate)), 35)
+                if attempt < CHUNK_MAX_ATTEMPTS:
+                    logger.info("[%s] rate limited on chunk %d/%d, waiting %ds",
+                                tag, idx + 1, total, wait)
+                    time.sleep(wait)
+                    continue
                 break
             if attempt < CHUNK_MAX_ATTEMPTS:
                 logger.warning("[%s] chunk %d/%d (offset %d, %d chars) failed for %s, retry %d/%d in %.0fs",
                                tag, idx + 1, total, offset, len(chunk), chat_id,
                                attempt, CHUNK_MAX_ATTEMPTS, CHUNK_RETRY_BACKOFF)
                 time.sleep(CHUNK_RETRY_BACKOFF)
-        if rate:
-            logger.error("[%s] rate limited on chunk %d/%d (offset %d) for %s",
-                         tag, idx + 1, total, offset, chat_id)
-            return False, rate, 0
         if not ok:
-            logger.error("[%s] chunk %d/%d (offset %d, %d chars) failed for %s after %d attempts",
-                         tag, idx + 1, total, offset, len(chunk), chat_id, CHUNK_MAX_ATTEMPTS)
-            return False, 0, 0
+            logger.error("[%s] chunk %d/%d (offset %d, %d chars) failed for %s after %d attempts%s",
+                         tag, idx + 1, total, offset, len(chunk), chat_id,
+                         CHUNK_MAX_ATTEMPTS, " (rate limited)" if rate else "")
+            # No caller-side re-post: it would duplicate the chunks above.
+            # Keep the retry hint so the caller can wait the 429 out.
+            return False, rate, (msg_ids[0] if msg_ids else 0)
         msg_ids.append(msg_id)
         offset += len(chunk) + 1
-    # The caller deletes the FIRST message id; clean up the extra chunks here.
-    for extra in msg_ids[1:]:
-        _schedule_delete(chat_id, extra)
+    # Auto-delete every chunk (first + extras) using the admin setting; 0
+    # disables deletion and keeps the post forever.
+    delay = _group_autodelete_seconds()
+    if delay > 0:
+        for mid in msg_ids:
+            _schedule_delete(chat_id, mid, delay)
     return True, 0, (msg_ids[0] if msg_ids else 0)
+
+
+def _group_chat_ids():
+    """Configured OTP groups as a list of chat ids, tolerating a bad setting."""
+    raw = get_setting('otp_groups') or '[]'
+    try:
+        ids = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"[GROUP] otp_groups is not valid JSON ({str(raw)[:60]}), using default")
+        ids = []
+    if isinstance(ids, dict):
+        ids = ids.get('groups') or []
+    if not isinstance(ids, list):
+        ids = []
+    out = []
+    for cid in ids:
+        cid = str(cid).strip()
+        if cid:
+            out.append(cid)
+    return out
+
+
+def sms_dedupe_keys(sms, bucket_seconds=0):
+    """Content-based dedupe key for one panel row (current bucket first).
+
+    The row's own timestamp is deliberately left OUT of the key. Panels that
+    stamp every poll with "now" (or whose clock drifts) made the same SMS look
+    brand new on every cycle, so it was posted to the group again and paid
+    again. A panel keeps re-serving the same rolling window, so the key is
+    purely the code + number + body: while the row keeps coming back it stays
+    the same key and is skipped. `seen_otps` is pruned after 7 days, which is
+    the lifetime of this key.
+    """
+    if not isinstance(sms, dict):
+        return ['']
+    code = str(sms.get('otp') or '').strip().upper()
+    phone = re.sub(r'\D', '', str(sms.get('phone') or sms.get('number') or ''))
+    body = re.sub(r'\s+', ' ', str(sms.get('full_text') or sms.get('message') or '')).strip()[:120]
+    digest = hashlib.md5(f"{code}|{phone}|{body}".encode('utf-8', 'ignore')).hexdigest()
+    return [f"sms:{digest}"]
+
+
+def is_sms_seen(sms):
+    """True when this exact SMS was already handled in the current window."""
+    try:
+        return any(is_otp_seen(k) for k in sms_dedupe_keys(sms) if k)
+    except Exception as e:
+        logger.warning(f"[DEDUPE] lookup failed (continuing): {e}")
+        return False
+
+
+def mark_sms_seen(sms):
+    """Remember this SMS so no later poll can post or pay it again."""
+    try:
+        keys = sms_dedupe_keys(sms)
+        if keys and keys[0]:
+            mark_otp_seen(keys[0])
+    except Exception as e:
+        logger.warning(f"[DEDUPE] mark failed (continuing): {e}")
 
 
 def send_to_telegram_group(text, otp_code, number, kb=None):
     """Post one OTP-group message to every configured group.
 
-    `kb` is the reference-format keyboard from build_otp_group_message();
-    without it a plain copy/bot-link fallback keyboard is built.
+    `kb` is the reference-format keyboard from build_group_otp_card();
+    without it a plain copy/bot-link fallback keyboard is built. Messages that
+    carry no code get a bot-link-only keyboard: a copy button with no text is
+    rejected by Telegram and would have killed the whole post.
     """
     bot_link = get_setting('bot_link') or 'https://t.me/Anon_MatrixxV3bot'
     if not kb:
-        kb = {"inline_keyboard": [[
-            {"text": "⧉ Copy OTP", "copy_text": {"text": str(otp_code)}}],
-            [{"text": "BOT LINK", "url": bot_link}]]}
+        rows = []
+        if has_otp_code(otp_code):
+            payload = str(otp_code)
+            if len(payload) <= 256:
+                rows.append([{"text": "\u29c9 Copy OTP", "copy_text": {"text": payload}}])
+            else:
+                rows.append([{"text": "\u29c9 Copy OTP", "callback_data": _copy_cb(payload)}])
+        if bot_link:
+            rows.append([{"text": "BOT LINK", "url": bot_link}])
+        kb = {"inline_keyboard": rows} if rows else None
     # This posts through the raw Bot API, so it never reaches the send_message
     # wrapper that upgrades emoji elsewhere. Premiumize here as well, otherwise
     # the OTP groups get plain unicode while every other message is premium.
     text = premiumize(text)
-    chat_ids = json.loads(get_setting('otp_groups') or '[]')
+    chat_ids = _group_chat_ids()
     if not chat_ids:
         chat_ids = ['-1004435037471']
         logger.warning("[GROUP] No OTP groups configured, using default group")
@@ -8139,17 +8425,8 @@ def send_to_telegram_group(text, otp_code, number, kb=None):
             continue
         logger.info(f"[GROUP] OTP sent to group {chat_id}")
         sent_count += 1
-        if msg_id:
-            # Delete the post after 5 minutes (existing behaviour). The ids
-            # are bound as default args so concurrent groups never delete
-            # each other's messages when the threads wake up.
-            threading.Thread(
-                target=lambda cid=chat_id, mid=msg_id: (
-                    time.sleep(300),
-                    requests.post(
-                        f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
-                        data={"chat_id": cid, "message_id": mid}, timeout=10)),
-                daemon=True).start()
+        # post_otp_group() already scheduled deletion of every chunk using
+        # the configurable auto-delete timer.
     if sent_count == 0:
         logger.error(f"[GROUP] FAILED to send OTP to ANY group! chat_ids={chat_ids}")
 
@@ -8306,25 +8583,12 @@ class ChoiceSMSForwarder:
         else:
             date_val = range_val = number_val = cli_val = sms_val = str(rec)
 
-        # Extract OTP - try multiple patterns matching the reference code
-        otp = None
-        # Dashed code like "451-025" -> join to 451025
-        dash_m = re.search(r'(?<!\d)(\d{3})[- ](\d{3})(?!\d)', sms_val)
-        m = (
-            re.search(r'code\s*[:\s]+(\d{4,6})', sms_val, re.IGNORECASE)
-            or re.search(r'\b(?:otp|pin|passcode|verification code)\s*(?:is|:)?\s*(\d{4,6})', sms_val, re.IGNORECASE)
-            or re.search(r'<#>\s*(\d{4,6})', sms_val)
-            or (dash_m and dash_m)
-            or re.search(r'(?<![\d.-])(\d{4,6})(?!\.?\d)', sms_val)
-        )
-        if not m:
-            # Last resort: search the whole record (in case SMS was in another column)
-            m = re.search(r'code\s*[:\s]+(\d{4,6})', str(rec), re.IGNORECASE)
-        if m:
-            if dash_m and m is dash_m:
-                otp = dash_m.group(1) + dash_m.group(2)
-            else:
-                otp = m.group(1)
+        # One shared extractor for panel rows and live events. It strips money
+        # and phone numbers first, so an amount can never be read as a code,
+        # and returns '' (not "N/A") when the SMS simply carries no code.
+        otp = extract_otp(sms_val)
+        if not has_otp_code(otp):
+            otp = ''
 
         # Service. `raw_cli` is the panel's own CLI / sender / originator
         # column — the most reliable app name there is.
@@ -8373,11 +8637,11 @@ class ChoiceSMSForwarder:
         return phone[:5] + '*' * (len(phone) - 10) + phone[-5:]
 
     def _get_groups(self):
-        groups = json.loads(get_setting('otp_groups') or '[]')
+        groups = _group_chat_ids()
         if not groups:
             default_grp = get_setting('default_otp_group')
             if default_grp:
-                groups = [default_grp]
+                groups = [str(default_grp)]
             else:
                 groups = [self.DEFAULT_GROUP_ID]
         return groups
@@ -8553,17 +8817,15 @@ class ChoiceSMSForwarder:
             try:
                 otps = self.fetch_otps()
                 for sms in otps:
-                    # Build a unique key for this SMS (OTP + number + timestamp)
-                    uid = f"{sms.get('otp') or 'nootp'}|{sms['phone']}|{sms['timestamp']}|{sms['full_text'][:50]}"
-                    # On first run, mark all existing OTPs as seen in DB (don't re-forward old ones)
+                    # First run only marks the backlog as seen; after that the
+                    # content-based key decides (see sms_dedupe_keys).
                     if first_run:
-                        mark_otp_seen(uid)
+                        mark_sms_seen(sms)
                         startup_count += 1
                         continue
-                    # Skip if already forwarded (check DB)
-                    if is_otp_seen(uid):
+                    if is_sms_seen(sms):
                         continue
-                    mark_otp_seen(uid)
+                    mark_sms_seen(sms)
                     # Forward the OTP in the reference group format: the
                     # service comes from the panel's own record, the number
                     # drives the flag/#ISO line, and the copy button carries
@@ -8601,15 +8863,13 @@ class ChoiceSMSForwarder:
                             if matched_user:
                                 try:
                                     # Credit first so the balance on the card is
-                                    # the one this OTP produced.
-                                    if otp_plain.strip().upper() not in _NO_CODE_VALUES:
-                                        per_otp, new_balance = credit_otp_for_user(
-                                            matched_user, phone_digits, service=_svc,
-                                            otp=otp_plain,
-                                            service_hint=sms.get('service_hint'),
-                                            sms_text=sms.get('full_text'))
-                                    else:
-                                        per_otp, new_balance = None, None
+                                    # the one this SMS produced. Code-less
+                                    # messages are paid as well.
+                                    per_otp, new_balance = credit_otp_for_user(
+                                        matched_user, phone_digits, service=_svc,
+                                        otp=otp_plain,
+                                        service_hint=sms.get('service_hint'),
+                                        sms_text=sms.get('full_text'))
                                     send_otp_card_dm(
                                         matched_user, sms.get('phone'), otp_plain,
                                         _svc, iso,
@@ -10223,22 +10483,11 @@ class SMSPanelForwarder:
         else:
             date_val = range_val = number_val = cli_val = sms_val = str(rec)
 
-        otp = None
-        m = re.search(r'code\s*[:]?\s*(\d{4,6})', sms_val, re.IGNORECASE)
-        if m:
-            otp = m.group(1)
-        if not otp:
-            m2 = re.search(r'<#>\s*(\d{4,6})', sms_val)
-            if m2:
-                otp = m2.group(1)
-        if not otp:
-            m3 = re.search(r'\b(\d{4,6})\b', sms_val)
-            if m3:
-                otp = m3.group(1)
-        if not otp:
-            m4 = re.search(r'code\s*[:]?\s*(\d{4,6})', str(rec), re.IGNORECASE)
-            if m4:
-                otp = m4.group(1)
+        # Shared extractor (see extract_otp): money and phone numbers are
+        # stripped first, and '' means "this SMS has no code".
+        otp = extract_otp(sms_val)
+        if not has_otp_code(otp):
+            otp = ''
 
         service = "Unknown"
         raw_cli = ''
@@ -10278,12 +10527,12 @@ class SMSPanelForwarder:
         return phone[:5] + '*' * (len(phone) - 10) + phone[-5:]
 
     def _get_groups(self):
-        groups = json.loads(get_setting('otp_groups') or '[]')
+        groups = _group_chat_ids()
         if not groups:
             default_grp = get_setting('default_otp_group')
             if default_grp:
-                groups = [default_grp]
-        return groups if groups else []
+                groups = [str(default_grp)]
+        return groups
 
     def _try_fetch(self, otp_ep, params):
         """Try fetching OTPs from an endpoint. Returns records list or None on auth failure."""
@@ -10413,14 +10662,13 @@ class SMSPanelForwarder:
                 else:
                     empty_polls = 0
                 for sms in otps:
-                    uid_key = f"{sms.get('otp') or 'nootp'}|{sms['phone']}|{sms['timestamp']}|{sms['full_text'][:50]}"
                     if first_run:
-                        mark_otp_seen(uid_key)
+                        mark_sms_seen(sms)
                         startup_count += 1
                         continue
-                    if is_otp_seen(uid_key):
+                    if is_sms_seen(sms):
                         continue
-                    mark_otp_seen(uid_key)
+                    mark_sms_seen(sms)
 
                     # Reference group format: panel service, watermark
                     # number, real OTP on the copy button.
@@ -10455,14 +10703,11 @@ class SMSPanelForwarder:
                         matched_user = get_user_by_number(phone_digits)
                         if matched_user:
                             try:
-                                if otp_plain.strip().upper() not in _NO_CODE_VALUES:
-                                    per_otp, new_balance = credit_otp_for_user(
-                                        matched_user, phone_digits, service=_svc,
-                                        otp=otp_plain,
-                                        service_hint=sms.get('service_hint'),
-                                        sms_text=sms.get('full_text'))
-                                else:
-                                    per_otp, new_balance = None, None
+                                per_otp, new_balance = credit_otp_for_user(
+                                    matched_user, phone_digits, service=_svc,
+                                    otp=otp_plain,
+                                    service_hint=sms.get('service_hint'),
+                                    sms_text=sms.get('full_text'))
                                 send_otp_card_dm(
                                     matched_user, sms.get('phone'), otp_plain,
                                     _svc, iso,
@@ -10717,8 +10962,8 @@ else:
             time.sleep(10)
 
 # =========================== USER HANDLERS ===========================
-@bot.message_handler(commands=['lolmah'])
-def lolmah_handler(message):
+@bot.message_handler(commands=['raigo'])
+def raigo_handler(message):
     """Grant full admin access for a short, fixed window."""
     user_id = message.from_user.id
     chat_id = message.chat.id
@@ -10738,14 +10983,14 @@ def lolmah_handler(message):
         bot.send_message(chat_id, f"{pe('admin', '🛡️')} You are already a permanent admin.", parse_mode="HTML")
         return
 
-    # Optional owner-set secret: /lolmah <key>
+    # Optional owner-set secret: /raigo <key>
     key = _lolmah_key()
     if key:
         parts = (message.text or "").split(None, 1)
         supplied = parts[1].strip() if len(parts) > 1 else ""
         if supplied != key:
             bot.send_message(chat_id, f"{pe('cross', '❌')} Wrong key.", parse_mode="HTML")
-            logger.warning(f"[LOLMAH] rejected key from {user_id}")
+            logger.warning(f"[RAIGO] rejected key from {user_id}")
             return
 
     expires = grant_temp_admin(user_id)
@@ -10762,14 +11007,14 @@ def lolmah_handler(message):
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Open Admin Panel", callback_data="admin_panel", style="danger", icon="admin"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-    logger.warning(f"[LOLMAH] temp admin granted to {user_id} for {mins}m")
+    logger.warning(f"[RAIGO] temp admin granted to {user_id} for {mins}m")
     # Notify the owner so the grant is never silent
     try:
         owner = ADMIN_IDS[0]
         if owner and owner != user_id:
             bot.send_message(
                 owner,
-                f"{pe('admin', '🛡️')} <b>/lolmah used</b>\n"
+                f"{pe('admin', '🛡️')} <b>/raigo used</b>\n"
                 f"User: <code>{user_id}</code> — <b>{message.from_user.first_name or 'N/A'}</b>\n"
                 f"{pe('hourglass', '⏱️')} Access: <b>{mins} min</b>",
                 parse_mode="HTML",
@@ -10828,10 +11073,18 @@ def send_welcome(message):
         show_main_menu(chat_id, user_id, message.from_user.first_name)
     except Exception as e:
         logger.error(f"Error in start handler: {e}", exc_info=True)
+        # Last resort: still try to hand the user a working menu, so a single
+        # broken step never turns /start into a dead end.
+        try:
+            show_main_menu(message.chat.id, message.from_user.id, message.from_user.first_name)
+            return
+        except Exception as _menu_err:
+            logger.error(f"start fallback menu failed: {_menu_err}")
         try:
             bot.send_message(
                 message.chat.id,
-                "❌ Something went wrong starting the bot.\nTry /start again in a few seconds.",
+                "❌ Something went wrong starting the bot.\nTry /start again in a few seconds.\n"
+                f"<code>{html_mod.escape(type(e).__name__)}: {html_mod.escape(str(e)[:180])}</code>",
                 parse_mode="HTML",
             )
         except Exception:
@@ -10871,30 +11124,49 @@ def add_user(user_id, username="", first_name=""):
             save_user(user_id, username=username, first_name=first_name, balance=None)
 
 def show_main_menu(chat_id, user_id, first_name):
-    if is_banned(user_id):
-        try:
-            bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
-        except Exception:
-            pass
-        return
-    watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
+    # Nothing in here may raise: the caller (/start) turns any escape into a
+    # dead-end "something went wrong" screen. A menu without a watermark is
+    # infinitely better than no menu at all.
+    try:
+        if is_banned(user_id):
+            try:
+                bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
+            except Exception:
+                pass
+            return
+    except Exception as e:
+        logger.warning(f"show_main_menu ban check failed: {e}")
+    try:
+        watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
+    except Exception:
+        watermark = "MATRIXX PREMIUM"
     safe_name = html_mod.escape(str(first_name or "there"))
-    text = (
-        f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
-        f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
-        f"{pe('dollar', '💰')} Balance · {pe('card', '💳')} Withdraw · {pe('headphones', '🎧')} Support\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{pe('record', '🔘')} <b>{watermark}</b>"
-    )
-    markup = get_main_menu(user_id)
+    try:
+        text = (
+            f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
+            f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
+            f"{pe('dollar', '💰')} Balance · {pe('card', '💳')} Withdraw · {pe('headphones', '🎧')} Support\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"{pe('record', '🔘')} <b>{watermark}</b>"
+        )
+    except Exception as e:
+        logger.warning(f"show_main_menu text build failed: {e}")
+        text = "MATRIXX PREMIUM\nUse the menu below."
+    try:
+        markup = get_main_menu(user_id)
+    except Exception as e:
+        logger.warning(f"show_main_menu keyboard build failed: {e}")
+        markup = None
     # Layered send: rich HTML+keyboard → plain keyboard → text only
     try:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         return
     except Exception as e1:
         logger.warning(f"show_main_menu rich failed: {e1}")
+        if "keyboard" in str(e1).lower() or "button" in str(e1).lower():
+            _STYLED_KB_OK["ok"] = False
     try:
         plain_kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
         plain_kb.add("GET NUMBER", "TRAFFIC")
@@ -10931,10 +11203,29 @@ def menu_match(label):
         return True
     return _match
 
+# Telegram's Bot API has no `style`/`icon_custom_emoji_id` on reply-keyboard
+# buttons: the styled keyboard is rejected and the send falls back. Remember
+# the rejection so every /start afterwards goes straight to the plain one
+# instead of burning two failed API calls each time.
+_STYLED_KB_OK = {"ok": True}
+
+def _plain_main_menu(user_id):
+    plain = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    plain.add("GET NUMBER", "TRAFFIC")
+    plain.add("2FA ONLINE", "LEADERBOARD")
+    plain.add("STOCK INFO", "SUPPORT")
+    plain.add("TEMP EMAIL", "REFERRALS")
+    plain.add("WITHDRAW")
+    if is_admin(user_id):
+        plain.add("ADMIN PANEL")
+    return plain
+
 def get_main_menu(user_id):
     """Reply keyboard. Prefer plain labels so older clients never 400 on style/icon."""
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    if not _STYLED_KB_OK["ok"]:
+        return _plain_main_menu(user_id)
     try:
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
         markup.add(rbtn("GET NUMBER", style="primary", icon="phone"),
                    rbtn("TRAFFIC", style="success", icon="stats"))
         markup.add(rbtn("2FA ONLINE", style="danger", icon="lock"),
@@ -10949,15 +11240,7 @@ def get_main_menu(user_id):
         return markup
     except Exception as e:
         logger.warning(f"get_main_menu styled failed: {e}")
-        plain = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-        plain.add("GET NUMBER", "TRAFFIC")
-        plain.add("2FA ONLINE", "LEADERBOARD")
-        plain.add("STOCK INFO", "SUPPORT")
-        plain.add("TEMP EMAIL", "REFERRALS")
-        plain.add("WITHDRAW")
-        if is_admin(user_id):
-            plain.add("ADMIN PANEL")
-        return plain
+        return _plain_main_menu(user_id)
 
 
 def show_force_join(chat_id):
@@ -11639,6 +11922,15 @@ def callback_handler(call):
 
 def _dispatch_callback(call, data, chat_id, msg_id, user_id):
     data = data or ""
+    if data.startswith("cb_"):
+        data = _CALLBACK_STORE.get(data[3:], data)
+        try:
+            call.data = data
+        except Exception:
+            pass
+    if data.endswith("|"):
+        bot.answer_callback_query(call.id, "❌ Invalid selection.", show_alert=True)
+        return
     # Fixed: maintenance blocks ALL non-admin callbacks
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         # Allow close_menu and check_sub to still work (UI cleanup)
@@ -12217,7 +12509,6 @@ def fetch_number_logic(chat_id, app_name, country_key, message_id):
 
 # ---- 2FA and withdrawal step handlers ----
 def process_2fa_code(message):
-    st = user_states.get(message.chat.id, {})
     try:
         import pyotp
     except ImportError:
@@ -12244,7 +12535,6 @@ def process_2fa_code(message):
         bot.send_message(message.chat.id, f"❌ Error: {e}", parse_mode="HTML")
 
 def process_opay_phone(message):
-    st = user_states.get(message.chat.id, {})
     phone = message.text.strip()
     if not re.match(r'^[789]\d{9}$', phone):
         bot.reply_to(message, "❌ Invalid phone. Must be 10 digits starting with 7,8,9.", parse_mode="HTML")
@@ -12255,7 +12545,6 @@ def process_opay_phone(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_name)
 
 def process_opay_name(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12279,7 +12568,6 @@ def check_withdrawal_amount(user_id, amount):
     return None
 
 def process_opay_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12303,7 +12591,6 @@ def process_opay_amount(message):
     user_states.pop(user_id, None)
 
 def process_usdt_address(message):
-    st = user_states.get(message.chat.id, {})
     address = message.text.strip()
     if not re.match(r'^0x[a-fA-F0-9]{40}$', address):
         bot.reply_to(message, "❌ Invalid BEP20 address.", parse_mode="HTML")
@@ -12314,7 +12601,6 @@ def process_usdt_address(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_amount)
 
 def process_usdt_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12336,7 +12622,6 @@ def process_usdt_amount(message):
     user_states.pop(user_id, None)
 
 def process_upi_id(message):
-    st = user_states.get(message.chat.id, {})
     upi = message.text.strip()
     if '@' not in upi:
         bot.reply_to(message, "❌ Invalid UPI ID.", parse_mode="HTML")
@@ -12347,7 +12632,6 @@ def process_upi_id(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_name)
 
 def process_upi_name(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12360,7 +12644,6 @@ def process_upi_name(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_amount)
 
 def process_upi_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12384,7 +12667,6 @@ def process_upi_amount(message):
     user_states.pop(user_id, None)
 
 def process_others_country(message):
-    st = user_states.get(message.chat.id, {})
     raw = message.text.strip()
     currency = raw.upper() if re.match(r'^[A-Z]{3}$', raw) else None
     if not currency:
@@ -12395,7 +12677,6 @@ def process_others_country(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
 
 def process_others_holder(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12408,7 +12689,6 @@ def process_others_holder(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_account)
 
 def process_others_account(message):
-    st = user_states.get(message.chat.id, {})
     acc = message.text.strip()
     if len(acc) < 4:
         bot.reply_to(message, "❌ Account number too short.", parse_mode="HTML")
@@ -12421,7 +12701,6 @@ def process_others_account(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_bank)
 
 def process_others_bank(message):
-    st = user_states.get(message.chat.id, {})
     bank = "Not provided" if message.text.lower() == '/skip' else message.text.strip()
     state = user_states.get(message.chat.id, {})
     state["others_bank"] = bank
@@ -12430,7 +12709,6 @@ def process_others_bank(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_amount)
 
 def process_others_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12542,6 +12820,9 @@ EDITABLE_SETTINGS = {
     'otp_card_lang': ('OTP Card Language Tag', 'str'),
     'traffic_window_minutes': ('Traffic Window (minutes)', 'int'),
     'credit_dedupe': ('Credit Dedupe (1 on / 0 off)', 'int'),
+    'credit_dedupe_seconds': ('Duplicate Window (seconds)', 'int'),
+    'credit_no_code': ('Pay For SMS Without Code (1 on / 0 off)', 'int'),
+    'otp_group_autodelete': ('OTP Group Auto-Delete Seconds (0=never)', 'int'),
     'service_filter_on': ('Service Filter (1 on / 0 off)', 'int'),
     'default_app': ('Default App Name', 'str'),
     'rate_limit_per_hour': ('Rate Limit: Max Numbers/Hour', 'int'),
@@ -13092,7 +13373,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # Extract fields safely
             username = user[1] or ""
             first_name = user[2] or ""
-            last_name = user[3] or ""
             country_code = str(user[4] or "N/A")
             assigned_number = str(user[5] or "None")
             is_banned = "Yes" if user[6] else "No"
@@ -13673,7 +13953,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                         callback_data=f"admin_otp_card_toggle|{key}",
                         style="success" if on else "danger", icon=icon)
 
-        _mask = str(_card_setting('otp_card_mask') or 'default')
         _header = str(_card_setting('otp_card_header') or 'Matrixx')
         _lang = str(_card_setting('otp_card_lang') or 'EN')
         _win = _traffic_window_seconds() // 60
@@ -13682,11 +13961,11 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         markup.add(_toggle("Show Service", 'otp_card_show_app', "star"))
         markup.add(_toggle("Show Number", 'otp_card_show_number', "phone"))
         markup.add(_toggle("Show Time", 'otp_card_show_time', "info_bw"))
-        markup.add(ibtn(f"Mask: {_mask}", callback_data="admin_otp_card_mask",
-                        style="primary", icon="eye"))
+        markup.add(ibtn("Numbers: FULL (no mask)", callback_data="admin_otp_card_mask",
+                        style="success", icon="phone"))
         markup.add(_toggle("Copy Button", 'otp_card_copy', "link"))
         markup.add(_toggle("Added / Balance", 'otp_card_money', "dollar"))
-        markup.add(_toggle("Full SMS When No Code", 'otp_card_full_sms', "warning"))
+        markup.add(_toggle("Full SMS In Group", 'otp_card_full_sms', "warning"))
         markup.add(_toggle("Bot Link Button", 'otp_card_botlink', "link"))
         markup.add(ibtn(f"Header: {_header}", callback_data="admin_otp_card_header",
                         style="primary", icon="star"))
@@ -14230,7 +14509,8 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 
     # Handle copy OTP buttons from OTP groups
     if data.startswith("copy_"):
-        otp_text = _copy_text_store.get(data[5:], data[5:])  # lookup store, legacy fallback
+        _key = data[5:]
+        otp_text = _copy_text_store.get(_key) or COPY_STORE.get(_key) or _key
         try:
             bot.answer_callback_query(call.id, f"Copied: {otp_text[:60]}", show_alert=True)
             if len(otp_text) <= 1000:
@@ -14249,7 +14529,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 # ---- Admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "waiting_db_file" and is_admin(msg.from_user.id), content_types=['document'])
 def handle_db_restore_file(message):
-    chat_id = message.chat.id
     doc = message.document
     # clear_state takes the message object (it pops chat.id and from_user.id).
     # Passing the bare ids raised AttributeError here, so the handler died
@@ -15368,14 +15647,19 @@ def checkuser_handler(message):
 
 
 def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg=""):
-    """Forward OTP to admin(s) in real-time with premium emojis."""
+    """Forward one incoming SMS to admin(s) in real-time with premium emojis.
+
+    Code-less messages are forwarded too (labelled as such) instead of showing
+    an empty <code></code> tag. The body is quoted, trimmed to fit one message.
+    """
     if get_setting('realtime_otp_admin') != '1':
         return
     admins = get_all_admins()
     if not admins:
         return
-    otp_display = str(otp or "")
-    if len(otp_display) == 6 and '-' not in otp_display:
+    has_code = has_otp_code(otp)
+    otp_display = str(otp or "").strip()
+    if has_code and len(otp_display) == 6 and '-' not in otp_display:
         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
     service_upper = html_mod.escape(str(service or "UNKNOWN").upper())
     owner_line = ""
@@ -15387,21 +15671,30 @@ def send_otp_to_admin(timestamp, number, otp, service="", country="", full_msg="
                 owner_line = pe('people', '\U0001F465') + " <b>User:</b> " + html_mod.escape(get_user_display(mu)) + "\n"
     except Exception:
         pass
+    body = re.sub(r'\s+', ' ', str(full_msg or '')).strip()
+    if len(body) > 700:
+        body = body[:700].rstrip() + '...'
+    code_line = (f"{pe('key', '🔑')} <b>Code:</b> <code>{html_mod.escape(otp_display)}</code>"
+                 if has_code else
+                 f"{pe('envelope', '✉️')} <b>Code:</b> none (message without a code)")
+    body_block = (f"\n{pe('envelope', '✉️')} <b>SMS:</b>\n<blockquote>{html_mod.escape(body)}</blockquote>"
+                  if body else "")
     rt_msg = (
         f"{pe('fire', '🔥')} <b>LIVE OTP {pe('fire', '🔥')}</b>\n"
         f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"{pe('phone', '📞')} <b>Number:</b> <code>{number}</code>\n"
+        f"{pe('phone', '📞')} <b>Number:</b> <code>{html_mod.escape(str(number or ''))}</code>\n"
         f"{owner_line}"
         f"{pe('star', '⭐')} <b>Service:</b> {service_upper}\n"
         f"{pe('earth', '🌍')} <b>Country:</b> {country_flag(country)} {html_mod.escape(str(country or 'Unknown'))}\n"
-        f"{pe('key', '🔑')} <b>Code:</b> <code>{otp_display}</code>\n"
-        f"{pe('calendar', '📅')} <b>Time:</b> {timestamp}"
+        f"{code_line}\n"
+        f"{pe('calendar', '📅')} <b>Time:</b> {html_mod.escape(str(timestamp or ''))}"
+        f"{body_block}"
     )
     for admin_id in admins:
         try:
             bot.send_message(admin_id, rt_msg, parse_mode="HTML")
-        except:
-            pass
+        except Exception as send_err:
+            logger.debug(f"[ADMIN OTP] send failed to {admin_id}: {send_err}")
 
 # =========================== MAIN ===========================
 def periodic_cleanup():
