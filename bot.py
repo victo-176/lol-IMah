@@ -11675,9 +11675,11 @@ def add_user(user_id, username="", first_name=""):
         if (username and not cur_uname) or (first_name and not cur_fname):
             save_user(user_id, username=username, first_name=first_name, balance=None)
 
-def _send_start_support_button(chat_id):
-    """Small inline Contact Support button shown under the /start message."""
+def _send_start_support_button(chat_id, user_id=None):
+    """Small inline Contact Support button shown under the /start message for normal users only."""
     try:
+        if user_id is not None and is_admin(user_id):
+            return
         kb = types.InlineKeyboardMarkup()
         kb.add(ibtn("Contact Support", callback_data="support_new",
                     style="success", icon="support"))
@@ -11722,7 +11724,7 @@ def show_main_menu(chat_id, user_id, first_name):
     # Layered send: rich HTML+keyboard → plain keyboard → text only
     try:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-        _send_start_support_button(chat_id)
+        _send_start_support_button(chat_id, user_id)
         return
     except Exception as e1:
         logger.warning(f"show_main_menu rich failed: {e1}")
@@ -11738,7 +11740,7 @@ def show_main_menu(chat_id, user_id, first_name):
         if is_admin(user_id):
             plain_kb.add("ADMIN PANEL")
         bot.send_message(chat_id, f"{WATERMARK_DEFAULT}\nHey! Use the menu below.", reply_markup=plain_kb)
-        _send_start_support_button(chat_id)
+        _send_start_support_button(chat_id, user_id)
         return
     except Exception as e2:
         logger.warning(f"show_main_menu plain failed: {e2}")
@@ -12471,7 +12473,8 @@ def show_support(chat_id):
     )
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(ibtn(pe_h + " SUPPORT (Open Chat)", url=support_link, style="success"))
-    markup.add(ibtn(pe_chat + " CONTACT SUPPORT", callback_data="support_new", style="primary"))
+    if not is_admin(chat_id):
+        markup.add(ibtn(pe_chat + " CONTACT SUPPORT", callback_data="support_new", style="primary"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 def show_referrals(chat_id):
