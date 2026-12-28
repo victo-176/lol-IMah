@@ -2950,9 +2950,11 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
         return price, None
     if not has_otp_code(otp) and str(get_setting('credit_no_code') or '1') == '0':
         # Admin turned off payment for messages without a code. They are still
-        # posted to the DM and the groups, they just do not pay.
+        # posted to the DM and the groups, they just do not pay. Returning 0.0
+        # (not None) stops the card from resolving a live price and showing a
+        # fake "Added +..." button.
         logger.info(f"[CREDIT] no code on {number} - credit_no_code is off")
-        return None, get_balance(user_id)
+        return 0.0, get_balance(user_id)
     service = normalize_app_label(service, sms_text, number,
                                   service_hint=service_hint,
                                   extra_hints=[get_setting('default_app')])
@@ -2980,7 +2982,12 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
             conn = _get_conn()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if (dedupe_enabled and
+                # Callers that pass already_claimed=True have already proved
+                # this SMS is a fresh event (live double-emit bucket or panel
+                # row timestamp). A real resend of the same code on the same
+                # number must pay again, so the credit-level window guard only
+                # covers direct calls that did not come through a sender path.
+                if ((not already_claimed) and dedupe_enabled and
                         _credited_recently(user_id, otp_key, seconds=window,
                                            number=number, conn=conn)):
                     conn.rollback()
@@ -3000,7 +3007,8 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
         if duplicate:
             logger.info(f"[CREDIT] duplicate OTP {otp_key} for user {user_id} "
                         f"on {number} - already paid")
-            return price, get_balance(user_id)
+            # Nothing was added, so tell the card not to show "Added +...".
+            return 0.0, get_balance(user_id)
         logger.info(f"[CREDIT] user {user_id} +{price} -> {new_balance} "
                     f"(app={service}, code={otp_key})")
     except Exception as e:
@@ -8405,10 +8413,17 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     otp_show = otp_plain
     body_show = body
 
-    # Full number, always: digits are shown as they are, the mask is gone.
+    # DM cards keep the full number. Group posts mask the middle digits with
+    # the four premium red dots so the raw phone number is not published.
     digits = re.sub(r'\D', '', str(number or ''))
     full_number = ('+' + digits) if digits else str(number or '').strip()
     display_number = html_mod.escape(full_number)
+    if for_group and digits and len(digits) >= 10:
+        dial = next((code for code in sorted(COUNTRY_CODES, key=len, reverse=True)
+                     if digits.startswith(code)), '')
+        prefix_len = len(dial) + 1 if dial else 5
+        display_number = ('+' + digits[:prefix_len] + pe('\U0001F534', '\U0001F534') * 4
+                          + digits[-4:])
 
     try:
         flag = country_flag(number)
