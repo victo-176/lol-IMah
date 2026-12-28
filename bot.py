@@ -6,7 +6,6 @@ Anon...☆ SMS BOT – Final Fixed Version
 - Number assignment message uses premium emojis in a clean layout
 - OTPs delivered to both user DM and groups
 - All previous fixes retained   
-
 V8 (this build):
 - DM OTP card carries CODE + money in the message body (not only buttons),
   money is resolved before the text is built, and delivery is layered so a
