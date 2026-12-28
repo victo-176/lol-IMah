@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MATRIXX PREMIUM SMS BOT – Final Fixed Version
+Anon...☆ SMS BOT – Final Fixed Version
 - /start works reliably with error handling
 - Premium emoji IDs for WhatsApp (5233354831984353090) and Togo flag (5294097669688415562)
 - Number assignment message uses premium emojis in a clean layout
@@ -42,6 +42,14 @@ import hashlib
 from datetime import datetime, timedelta
 from collections import defaultdict
 
+# All displayed and stored times use Nigeria time (West Africa Time, UTC+1).
+os.environ["TZ"] = "Africa/Lagos"
+try:
+    time.tzset()
+except Exception:
+    pass
+
+WATERMARK_DEFAULT = "Anon...\u2606"
 import telebot
 from telebot import types
 
@@ -262,18 +270,21 @@ def debit_user_balance(user_id, amount, reason="debit", note=None):
 def _apply_balance_credit(conn, user_id, amount, reason, number, service, otp,
                           *, require_ledger=False):
     c = conn.cursor()
+    # Every user (admin or not) gets the same credit path. Make sure the
+    # row exists first, then update it; both run inside the caller's txn.
     try:
-        c.execute("INSERT OR IGNORE INTO users "
-                  "(user_id, username, first_name, last_name, balance) "
-                  "VALUES (?, '', '', '', 0)", (user_id,))
+        c.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
+                  (user_id,))
     except Exception as row_err:
         logger.warning(f"user row ensure failed for {user_id}: {row_err}")
     c.execute("UPDATE users SET balance = ROUND(COALESCE(balance, 0) + ?, 6) "
               "WHERE user_id = ?", (amount, user_id))
     if c.rowcount == 0:
         logger.error(f"credit hit 0 rows for user {user_id} - retrying insert")
-        c.execute("INSERT INTO users (user_id, username, first_name, last_name, balance) "
-                  "VALUES (?, '', '', '', ?)", (user_id, amount))
+        c.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
+                  (user_id,))
+        c.execute("UPDATE users SET balance = ROUND(COALESCE(balance, 0) + ?, 6) "
+                  "WHERE user_id = ?", (amount, user_id))
     row = c.execute("SELECT COALESCE(balance, 0) FROM users WHERE user_id = ?",
                     (user_id,)).fetchone()
     new_bal = float(row[0]) if row else amount
@@ -1479,7 +1490,12 @@ def init_db():
             c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (eid,))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('force_sub_enabled', '0')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_groups', '[]')")
-        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('watermark', 'MATRIXX PREMIUM')")
+        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('watermark', ?)",
+                  (WATERMARK_DEFAULT,))
+        # Move the old default watermark over to the new one.
+        c.execute("UPDATE bot_settings SET value=? WHERE key='watermark' "
+                  "AND (value IS NULL OR TRIM(value)='' OR value='MATRIXX PREMIUM')",
+                  (WATERMARK_DEFAULT,))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('support_link', 'https://t.me/Jibohu1')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('cooldown', '60')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('num_per_request', '1')")
@@ -1506,11 +1522,31 @@ def init_db():
             # A message with no code is still a delivered SMS, so it pays at
             # the same folder/file rate unless the admin switches this off.
             ('credit_no_code', '1'),
-            ('otp_group_autodelete', '300'),
+            ('otp_group_autodelete', '0'),
             ('service_filter_on', '0'),
         ):
             c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)", (_k, _v))
+        # OTP group posts are kept forever now: clear the old 300s default.
+        c.execute("UPDATE bot_settings SET value='0' WHERE key='otp_group_autodelete' "
+                  "AND TRIM(COALESCE(value, ''))='300'")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('maintenance', '0')")
+        c.execute('''CREATE TABLE IF NOT EXISTS join_requests (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            status TEXT DEFAULT 'pending',
+            requested_at TEXT,
+            processed_at TEXT,
+            processed_by INTEGER
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS otp_repeat_guard (
+            hash TEXT PRIMARY KEY,
+            number TEXT,
+            otp TEXT,
+            first_seen TEXT
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_repeat_number ON otp_repeat_guard(number)")
         # Ensure no duplicate numbers across users (migration for existing DBs)
         try:
             c.execute("SELECT user_id, assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
@@ -1617,7 +1653,8 @@ def init_db():
             'balances', 'leaderboard', 'traffic_log', 'withdrawal_requests',
             'otp_counts', 'seen_otps', 'sms_panels',
             'broadcasts', 'admin_logs', 'group_settings',
-            'number_history', 'blacklist', 'bulk_operations', 'balance_ledger'
+            'number_history', 'blacklist', 'bulk_operations', 'balance_ledger',
+            'join_requests', 'otp_repeat_guard'
         ]
         existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for table in required_tables:
@@ -1772,6 +1809,175 @@ def seen_otps_count():
             return c.fetchone()[0] or 0
         finally:
             conn.close()
+
+
+# ---- Permanent repeat guard: the same OTP on the same number only counts once ----
+def _repeat_key(number, otp=None, sms_text=None):
+    """Stable forever-key for one OTP/number pair (or one code-less message)."""
+    digits = re.sub(r'\D', '', str(number or ''))
+    code = str(otp or '').strip()
+    if has_otp_code(code):
+        return f"OTP:{digits}:{code}"
+    body = re.sub(r'\s+', ' ', str(sms_text or '')).strip().lower()
+    digest = hashlib.md5(body.encode('utf-8', 'ignore')).hexdigest()[:16]
+    return f"MSG:{digits}:{digest}"
+
+
+def claim_otp_once(number, otp=None, sms_text=None):
+    """Return True only the first time this OTP/number is seen, ever.
+
+    Repeated codes on the same number are dropped every time and never pay
+    again, no matter how much time passes.
+    """
+    try:
+        key = _repeat_key(number, otp, sms_text)
+        digits = re.sub(r'\D', '', str(number or ''))
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute(
+                    "INSERT OR IGNORE INTO otp_repeat_guard (hash, number, otp, first_seen) "
+                    "VALUES (?, ?, ?, ?)",
+                    (key, digits, str(otp or ''),
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+                return c.rowcount > 0
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.warning(f"[REPEAT] guard failed (continuing): {e}")
+        return True
+
+
+# ---- First-time user join requests (admin approval gate) ----
+JOIN_PENDING_TEXT = "Your request is being processed. Try again shortly."
+JOIN_REJECTED_TEXT = "Failed to connect ;49.299"
+
+
+def get_join_request(user_id):
+    try:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT user_id, username, first_name, last_name, status, requested_at "
+                "FROM join_requests WHERE user_id=?", (user_id,)).fetchone()
+            return row
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"get_join_request failed: {e}")
+        return None
+
+
+def get_join_status(user_id):
+    """'approved' / 'pending' / 'rejected' / None for a new user."""
+    try:
+        if is_admin(user_id):
+            return "approved"
+        row = get_join_request(user_id)
+        if row:
+            return str(row[4] or "pending")
+        if get_user(user_id):
+            return "approved"  # users from before this feature stay allowed
+    except Exception as e:
+        logger.warning(f"get_join_status failed: {e}")
+    return None
+
+
+def is_user_approved(user_id):
+    return get_join_status(user_id) == "approved"
+
+
+def create_join_request(user_id, username="", first_name="", last_name=""):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO join_requests "
+                "(user_id, username, first_name, last_name, status, requested_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?)",
+                (user_id, username or "", first_name or "", last_name or "", now))
+            conn.commit()
+            row = c.execute("SELECT status FROM join_requests WHERE user_id=?",
+                            (user_id,)).fetchone()
+            return row[0] if row else "pending"
+        finally:
+            conn.close()
+
+
+def set_join_status(user_id, status, admin_id=None):
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute(
+                "UPDATE join_requests SET status=?, processed_at=?, processed_by=? "
+                "WHERE user_id=?",
+                (status, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                 admin_id, user_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def notify_admin_join_request(user_id, username="", first_name="", last_name=""):
+    """Send the join request with full user details and Accept/Reject buttons."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        f"{pe('new_badge', '\U0001F195')} <b>NEW JOIN REQUEST</b>",
+        "\u2501" * 19,
+        f"{pe('people', '\U0001F464')} <b>Name:</b> {html_mod.escape(str(first_name or 'N/A'))}",
+        f"{pe('people', '\U0001F464')} <b>Last Name:</b> {html_mod.escape(str(last_name or 'N/A'))}",
+        f"{pe('link', '\U0001F517')} <b>Username:</b> "
+        + (f"@{html_mod.escape(str(username))}" if username else "N/A"),
+        f"{pe('lock', '\U0001F194')} <b>User ID:</b> <code>{user_id}</code>",
+        f"{pe('clock', '\U0001F552')} <b>Requested:</b> {now} (WAT)",
+        "\u2501" * 19,
+        "Accept to let this user use the bot, or reject to block them.",
+    ]
+    text = "\n".join(lines)
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        ibtn("\u2705 ACCEPT", callback_data=f"join_accept|{user_id}",
+             style="success", icon="checkmark"),
+        ibtn("\u274C REJECT", callback_data=f"join_reject|{user_id}",
+             style="danger", icon="cross"),
+    )
+    for admin in get_all_admins():
+        try:
+            bot.send_message(admin, text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.warning(f"join request notify failed for admin {admin}: {e}")
+
+
+def block_unapproved_callback(call):
+    """True and answered when this callback belongs to an unapproved user."""
+    try:
+        uid = call.from_user.id
+        if is_admin(uid) or is_user_approved(uid):
+            return False
+        st = get_join_status(uid)
+        msg = JOIN_REJECTED_TEXT if st == "rejected" else JOIN_PENDING_TEXT
+        bot.answer_callback_query(call.id, msg, show_alert=True)
+    except Exception:
+        pass
+    return True
+
+
+def send_join_gate_message(chat_id, user_id, notice=None):
+    """Tell an unapproved user why they cannot use the bot yet."""
+    status = get_join_status(user_id)
+    if status == "rejected":
+        text = JOIN_REJECTED_TEXT
+    else:
+        text = notice or JOIN_PENDING_TEXT
+    try:
+        bot.send_message(chat_id, text, parse_mode="HTML")
+    except Exception:
+        pass
 
 # =========================== HELPER FUNCTIONS ===========================
 def get_setting(key):
@@ -2670,10 +2876,11 @@ def _credited_recently(user_id, otp, seconds=90, number=None, conn=None):
     try:
         if owns_conn:
             conn = sqlite3.connect(DB_PATH, timeout=30)
+        cutoff = (datetime.now() - timedelta(seconds=int(seconds))).strftime("%Y-%m-%d %H:%M:%S")
         rows = conn.execute(
             "SELECT number FROM balance_ledger WHERE user_id=? AND otp=? "
-            "AND reason='otp' AND timestamp >= datetime('now', ?)",
-            (user_id, otp, f'-{int(seconds)} seconds')).fetchall()
+            "AND reason='otp' AND timestamp >= ?",
+            (user_id, otp, cutoff)).fetchall()
         number_key = re.sub(r'\D', '', str(number or ''))
         return any(re.sub(r'\D', '', str(row[0] or '')) == number_key
                    for row in rows)
@@ -2688,7 +2895,7 @@ def _credited_recently(user_id, otp, seconds=90, number=None, conn=None):
 
 
 def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
-                        service_hint=None, sms_text=None):
+                        service_hint=None, sms_text=None, already_claimed=False):
     """The one place an OTP turns into money. Returns (price, balance).
 
     Every delivery path (IVASMS live feed, Choice SMS, generic panels) calls
@@ -2720,6 +2927,13 @@ def credit_otp_for_user(user_id, number, service=None, otp=None, price=None,
         logger.warning(f"[CREDIT] no price set for {number} (app={service}) - skipped")
         return None, get_balance(user_id)
 
+    # Repeated OTP on the same number is dropped every time and never pays
+    # twice, no matter how much time passes.
+    if not already_claimed:
+        if not claim_otp_once(number, otp, sms_text):
+            logger.info(f"[CREDIT] repeated OTP on {number} for user {user_id} "
+                        f"- dropped (no balance added)")
+            return price, get_balance(user_id)
     try:
         dedupe_enabled = str(get_setting('credit_dedupe') or '1') != '0'
         # Messages that carry no code still pay: the price comes from the same
@@ -4886,9 +5100,10 @@ def backfill_app_labels(limit=200000):
                 window = _traffic_window_seconds()
                 cutoff = int(time.time()) - window
                 c.execute("DELETE FROM traffic_events")
+                _bf_cutoff = (datetime.now() - timedelta(minutes=int(window // 60) + 10)
+                              ).strftime("%Y-%m-%d %H:%M:%S")
                 c.execute("SELECT number, service, country, timestamp FROM otp_logs "
-                          "WHERE timestamp >= datetime('now', ?)",
-                          (f'-{int(window // 60) + 10} minutes',))
+                          "WHERE timestamp >= ?", (_bf_cutoff,))
                 for number, service, country, ts in c.fetchall():
                     epoch = _epoch_from_ts(ts)
                     if epoch is None or epoch < cutoff:
@@ -4980,8 +5195,9 @@ def log_user_activity(user_id, action, details=""):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("INSERT INTO user_activity (user_id, action, details, timestamp) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-                  (user_id, action, details))
+        c.execute("INSERT INTO user_activity (user_id, action, details, timestamp) VALUES (?, ?, ?, ?)",
+                  (user_id, action, details,
+                   datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -5465,7 +5681,9 @@ def _panel_test_card(chat_id, panel_name, login_type, username, cfg=None):
 def get_dashboard_stats():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT COUNT(DISTINCT user_id) FROM user_activity WHERE timestamp > datetime('now', '-1 day')")
+    _day_cutoff = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    c.execute("SELECT COUNT(DISTINCT user_id) FROM user_activity WHERE timestamp > ?",
+              (_day_cutoff,))
     active_users_24h = c.fetchone()[0] or 0
     c.execute("SELECT COUNT(*) FROM users WHERE is_banned=0")
     total_users = c.fetchone()[0] or 0
@@ -6515,7 +6733,7 @@ def load_data():
     for k, v in c.fetchall():
         data[k] = v
     conn.close()
-    data["watermark"] = get_setting("watermark") or "MATRIXX PREMIUM"
+    data["watermark"] = get_setting("watermark") or WATERMARK_DEFAULT
     return data
 
 # =========================== BOT INIT ===========================
@@ -6525,6 +6743,8 @@ bot = telebot.TeleBot(BOT_TOKEN)
 @bot.callback_query_handler(func=lambda call: call.data == "live_support_start")
 def live_support_start(call):
     """User wants to send a message to admin."""
+    if block_unapproved_callback(call):
+        return
     user_id = call.from_user.id
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         bot.answer_callback_query(call.id, "\u274c Bot is under maintenance.", show_alert=True)
@@ -6683,6 +6903,8 @@ def admin_msg_user_send(message):
 
 @bot.callback_query_handler(func=lambda call: call.data == "user_reply_admin")
 def user_reply_admin_start(call):
+    if block_unapproved_callback(call):
+        return
     """User wants to reply to an admin message."""
     set_state(call.message.chat.id, "user_reply_admin_msg")
     bot.answer_callback_query(call.id)
@@ -7304,6 +7526,11 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
     otp = extract_otp(sms)
     if not has_otp_code(otp):
         otp = ''          # one canonical "no code" value for the whole path
+    # Same OTP on the same number is dropped every time (no group post,
+    # no DM, no balance credit).
+    if not claim_otp_once(number, otp, sms):
+        logger.info(f"[REPEAT] dropped repeated OTP on {number}")
+        return
     country_name, iso, _ = get_country_info(number)
     # One resolver for every path: panel CLI/originator -> brand in the SMS
     # body -> the app this number was sold under -> "UNKNOWN". Never "SMS",
@@ -7335,7 +7562,7 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
     if user_id:
         per_otp, new_balance = credit_otp_for_user(
             user_id, number, service=service, otp=otp,
-            service_hint=service_hint, sms_text=sms)
+            service_hint=service_hint, sms_text=sms, already_claimed=True)
     else:
         per_otp, new_balance = None, None
 
@@ -7351,7 +7578,8 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None, service_hin
         number_link, channel_link = _otp_group_links()
         text, kb = build_group_otp_card(number, otp, service, iso, sms_text=sms,
                                         number_link=number_link,
-                                        channel_link=channel_link)
+                                        channel_link=channel_link,
+                                        panel_name="IVASMS Live")
         send_to_telegram_group(text, otp, number, kb)
     except Exception as e:
         logger.error(f"send_to_telegram_group failed: {e}")
@@ -7572,11 +7800,15 @@ def split_html_message(text, limit=TELEGRAM_TEXT_LIMIT):
 
 
 def _group_autodelete_seconds():
-    """Seconds before an OTP group post is deleted (0 keeps it forever)."""
+    """Seconds before an OTP group post is deleted (0 keeps it forever).
+
+    OTP group posts are never deleted now: only an explicit positive admin
+    setting enables auto-delete.
+    """
     try:
-        return max(0, int(float(get_setting('otp_group_autodelete') or 300)))
+        return max(0, int(float(get_setting('otp_group_autodelete') or 0)))
     except (TypeError, ValueError):
-        return 300
+        return 0
 
 
 def _schedule_delete(chat_id, msg_id, delay=None):
@@ -7872,10 +8104,20 @@ def _card_money(number, app_hint=None, user_id=None):
         logger.debug(f"otp card money lookup failed: {e}")
         return None, None
 
+_SMALL_CAPS = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘqʀsᴛᴜᴠᴡxʏᴢ")
+
+
+def tiny_text(value):
+    """Unicode small-caps text, used as the very small panel label."""
+    return str(value or "").lower().translate(_SMALL_CAPS)
+
+
 def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
                     price=None, balance=None, app_hint=None, user_id=None,
                     for_group=False, number_link=None, channel_link=None,
-                    header=None, lang=None):
+                    header=None, lang=None, panel_name=None):
     """Build the card sent to a user's DM or posted into the OTP groups.
 
     Number: always the FULL number (dial code + every digit). Nothing is
@@ -7964,6 +8206,11 @@ def _otp_card_parts(number, otp, service=None, iso=None, *, sms_text=None,
     if quote_body:
         expandable = " expandable" if _card_flag('otp_card_box_premium') else ""
         text += f"\n\n<blockquote{expandable}>" + html_mod.escape(body) + "</blockquote>"
+    # Group post: panel name as very small text below the card.
+    if for_group and panel_name:
+        text += ("\n<i><code>"
+                 + html_mod.escape(tiny_text("panel · " + str(panel_name)))
+                 + "</code></i>")
 
     # Plain twin: everything the card shows, in text order, for clients that
     # reject HTML or the keyboard.
@@ -8110,11 +8357,12 @@ def send_otp_card_dm(chat_id, number, otp, service=None, iso=None, *, sms_text=N
 
 
 def build_group_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
-                         number_link=None, channel_link=None):
+                         number_link=None, channel_link=None, panel_name=None):
     """Group post: full number, copyable code (or the whole SMS), link buttons."""
     text, kb, _fallback = _otp_card_parts(
         number, otp, service, iso, sms_text=sms_text, for_group=True,
-        number_link=number_link, channel_link=channel_link)
+        number_link=number_link, channel_link=channel_link,
+        panel_name=panel_name)
     return text, kb
 
 
@@ -8831,6 +9079,10 @@ class ChoiceSMSForwarder:
                     # drives the flag/#ISO line, and the copy button carries
                     # the real (unformatted) OTP.
                     otp_plain = str(sms.get('otp') or '')
+                    if not claim_otp_once(sms.get('phone'), otp_plain,
+                                          sms.get('full_text')):
+                        logger.info(f"Choice SMS: repeated OTP dropped for {sms.get('phone')}")
+                        continue
                     otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
@@ -8840,7 +9092,8 @@ class ChoiceSMSForwarder:
                     msg, kb = build_group_otp_card(
                         sms.get('phone'), otp_plain, _svc, iso,
                         sms_text=sms.get('full_text'),
-                        number_link=number_link, channel_link=channel_link)
+                        number_link=number_link, channel_link=channel_link,
+                        panel_name="Choice SMS")
                     groups = self._get_groups()
                     sent = 0
                     for gid in groups:
@@ -8869,7 +9122,8 @@ class ChoiceSMSForwarder:
                                         matched_user, phone_digits, service=_svc,
                                         otp=otp_plain,
                                         service_hint=sms.get('service_hint'),
-                                        sms_text=sms.get('full_text'))
+                                        sms_text=sms.get('full_text'),
+                                        already_claimed=True)
                                     send_otp_card_dm(
                                         matched_user, sms.get('phone'), otp_plain,
                                         _svc, iso,
@@ -10673,6 +10927,10 @@ class SMSPanelForwarder:
                     # Reference group format: panel service, watermark
                     # number, real OTP on the copy button.
                     otp_plain = str(sms.get('otp') or '')
+                    if not claim_otp_once(sms.get('phone'), otp_plain,
+                                          sms.get('full_text')):
+                        logger.info(f"Panel [{self.name}]: repeated OTP dropped for {sms.get('phone')}")
+                        continue
                     otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
@@ -10682,7 +10940,8 @@ class SMSPanelForwarder:
                     msg, kb = build_group_otp_card(
                         sms.get('phone'), otp_plain, _svc, iso,
                         sms_text=sms.get('full_text'),
-                        number_link=number_link, channel_link=channel_link)
+                        number_link=number_link, channel_link=channel_link,
+                        panel_name=self.name)
                     groups = self._get_groups()
                     sent = 0
                     for gid in groups:
@@ -10707,7 +10966,8 @@ class SMSPanelForwarder:
                                     matched_user, phone_digits, service=_svc,
                                     otp=otp_plain,
                                     service_hint=sms.get('service_hint'),
-                                    sms_text=sms.get('full_text'))
+                                    sms_text=sms.get('full_text'),
+                                    already_claimed=True)
                                 send_otp_card_dm(
                                     matched_user, sms.get('phone'), otp_plain,
                                     _svc, iso,
@@ -11043,6 +11303,21 @@ def send_welcome(message):
         if get_setting('maintenance') == '1' and not is_admin(user_id):
             bot.send_message(chat_id, "❌ Bot is under maintenance. Please try again later.", parse_mode="HTML")
             return
+        # First-time users must be accepted by an admin before anything works.
+        if not is_admin(user_id):
+            _req = get_join_request(user_id)
+            _existing = get_user(user_id)
+            _uname = message.from_user.username or ""
+            _fname = message.from_user.first_name or ""
+            _lname = message.from_user.last_name or ""
+            if _req is None and _existing is None:
+                create_join_request(user_id, _uname, _fname, _lname)
+                notify_admin_join_request(user_id, _uname, _fname, _lname)
+                send_join_gate_message(chat_id, user_id)
+                return
+            if _req is not None and str(_req[4] or "pending") != "approved":
+                send_join_gate_message(chat_id, user_id)
+                return
         if message.text and 'ref_' in message.text:
             try:
                 ref = int(message.text.split('ref_')[1].split()[0])
@@ -11137,13 +11412,13 @@ def show_main_menu(chat_id, user_id, first_name):
     except Exception as e:
         logger.warning(f"show_main_menu ban check failed: {e}")
     try:
-        watermark = html_mod.escape(str(get_setting('watermark') or "MATRIXX PREMIUM"))
+        watermark = html_mod.escape(str(get_setting('watermark') or WATERMARK_DEFAULT))
     except Exception:
-        watermark = "MATRIXX PREMIUM"
+        watermark = WATERMARK_DEFAULT
     safe_name = html_mod.escape(str(first_name or "there"))
     try:
         text = (
-            f"{pe('fire', '🔥')} <b>MATRIXX PREMIUM</b>\n"
+            f"{pe('fire', '🔥')} <b>{html_mod.escape(WATERMARK_DEFAULT)}</b>\n"
             f"{pe('wave', '👋')} Hey, <a href=\"tg://user?id={user_id}\">{safe_name}</a>!\n"
             f"━━━━━━━━━━━━━━━\n"
             f"{pe('phone', '📱')} Get Number · {pe('stats', '📊')} Traffic · {pe('top', '👑')} Leaderboard\n"
@@ -11153,7 +11428,7 @@ def show_main_menu(chat_id, user_id, first_name):
         )
     except Exception as e:
         logger.warning(f"show_main_menu text build failed: {e}")
-        text = "MATRIXX PREMIUM\nUse the menu below."
+        text = f"{WATERMARK_DEFAULT}\nUse the menu below."
     try:
         markup = get_main_menu(user_id)
     except Exception as e:
@@ -11176,12 +11451,12 @@ def show_main_menu(chat_id, user_id, first_name):
         plain_kb.add("WITHDRAW")
         if is_admin(user_id):
             plain_kb.add("ADMIN PANEL")
-        bot.send_message(chat_id, "MATRIXX PREMIUM\nHey! Use the menu below.", reply_markup=plain_kb)
+        bot.send_message(chat_id, f"{WATERMARK_DEFAULT}\nHey! Use the menu below.", reply_markup=plain_kb)
         return
     except Exception as e2:
         logger.warning(f"show_main_menu plain failed: {e2}")
     try:
-        bot.send_message(chat_id, "MATRIXX PREMIUM — send /start again if the menu is missing.")
+        bot.send_message(chat_id, f"{WATERMARK_DEFAULT} — send /start again if the menu is missing.")
     except Exception as e3:
         logger.error(f"show_main_menu total failure: {e3}")
 
@@ -11192,6 +11467,9 @@ def menu_match(label):
         if not m.text:
             return False
         if not m.text.strip().upper().endswith(label.upper()):
+            return False
+        if not is_admin(m.from_user.id) and not is_user_approved(m.from_user.id):
+            send_join_gate_message(m.chat.id, m.from_user.id)
             return False
         # Block non-admin users during maintenance
         if get_setting('maintenance') == '1' and not is_admin(m.from_user.id):
@@ -11250,6 +11528,8 @@ def show_force_join(chat_id):
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
 def check_sub(call):
+    if block_unapproved_callback(call):
+        return
     if force_sub_check(call.from_user.id):
         bot.answer_callback_query(call.id, "✅ Verified!", show_alert=True)
         if getattr(call, "message", None) is not None:
@@ -11263,6 +11543,14 @@ def check_sub(call):
 @bot.message_handler(func=lambda msg: not is_admin(msg.from_user.id) and is_banned(msg.from_user.id), content_types=['text', 'photo', 'document', 'voice', 'video', 'sticker'])
 def blocked_banned_user(message):
     bot.send_message(message.chat.id, "🚫 You are banned from this bot.", parse_mode="HTML")
+
+
+# ---- Pending join request gate: nothing works until an admin accepts ----
+@bot.message_handler(func=lambda msg: not is_admin(msg.from_user.id)
+                     and not is_user_approved(msg.from_user.id),
+                     content_types=['text', 'photo', 'document', 'voice', 'video', 'sticker'])
+def blocked_pending_user(message):
+    send_join_gate_message(message.chat.id, message.from_user.id)
 
 # ---- Text handlers ----
 @bot.message_handler(func=menu_match("GET NUMBER"))
@@ -11692,6 +11980,95 @@ def balance_history_command(message):
     show_balance_history(message.chat.id, user_id=target)
 
 
+@bot.message_handler(commands=["balance", "bal"])
+def balance_command(message):
+    """Quick balance + recent credits for any user."""
+    if not is_admin(message.from_user.id) and not is_user_approved(message.from_user.id):
+        send_join_gate_message(message.chat.id, message.from_user.id)
+        return
+    show_balance_history(message.chat.id, user_id=message.from_user.id)
+
+
+@bot.message_handler(commands=["profile", "me"])
+def profile_command(message):
+    """Show the caller's profile, balance, numbers and OTP count."""
+    uid = message.from_user.id
+    if not is_admin(uid) and not is_user_approved(uid):
+        send_join_gate_message(message.chat.id, uid)
+        return
+    user = get_user(uid)
+    uname = (user[1] if user and len(user) > 1 else "") or ""
+    fname = (user[2] if user and len(user) > 2 else "") or (message.from_user.first_name or "N/A")
+    lname = (user[3] if user and len(user) > 3 else "") or ""
+    assigned = _split_assigned(user[5]) if user and len(user) > 5 else []
+    balance = get_balance(uid)
+    otp_count = 0
+    try:
+        conn = _get_conn()
+        try:
+            otp_count = conn.execute(
+                "SELECT COUNT(*) FROM otp_logs WHERE assigned_to=?", (uid,)).fetchone()[0] or 0
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    full_name = (fname + (" " + lname if lname else "")).strip() or "N/A"
+    text = (
+        f"{pe('profile', '\U0001F464')} <b>MY PROFILE</b>\n"
+        + "\u2501" * 19 + "\n"
+        f"{pe('people', '\U0001F464')} <b>Name:</b> {html_mod.escape(full_name)}\n"
+        f"{pe('link', '\U0001F517')} <b>Username:</b> "
+        + (f"@{html_mod.escape(uname)}" if uname else "N/A") + "\n"
+        f"{pe('lock', '\U0001F194')} <b>ID:</b> <code>{uid}</code>\n"
+        f"{pe('dollar', '\U0001F4B0')} <b>Balance:</b> ${balance:.4f}\n"
+        f"{pe('phone', '\U0001F4F1')} <b>OTPs received:</b> {otp_count}\n"
+        f"{pe('stats', '\U0001F4CA')} <b>Numbers:</b> "
+        + (f"<code>{html_mod.escape(', '.join(assigned))}</code>" if assigned else "none") + "\n"
+        f"{pe('clock', '\U0001F552')} <b>Time (WAT):</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Balance History", callback_data="bal_hist|self", style="success", icon="record"))
+    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.message_handler(commands=["pending", "requests"])
+def pending_requests_command(message):
+    """Admin: list users waiting for join approval with Accept/Reject buttons."""
+    if not is_admin(message.from_user.id):
+        bot.reply_to(message, "Admin only.", parse_mode="HTML")
+        return
+    rows = []
+    try:
+        conn = _get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT user_id, username, first_name, last_name, requested_at "
+                "FROM join_requests WHERE status='pending' ORDER BY requested_at DESC LIMIT 15"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"pending_requests query failed: {e}")
+    if not rows:
+        bot.send_message(message.chat.id, "No pending join requests.", parse_mode="HTML")
+        return
+    for uid, uname, fname, lname, when in rows:
+        disp = (fname or "N/A") + ((" " + lname) if lname else "")
+        if uname:
+            disp += f" (@{uname})"
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.row(
+            ibtn("\u2705 ACCEPT", callback_data=f"join_accept|{uid}",
+                 style="success", icon="checkmark"),
+            ibtn("\u274C REJECT", callback_data=f"join_reject|{uid}",
+                 style="danger", icon="cross"),
+        )
+        bot.send_message(
+            message.chat.id,
+            f"{pe('new_badge', '\U0001F195')} <b>{html_mod.escape(str(disp))}</b>\n"
+            f"ID: <code>{uid}</code>\nRequested: {html_mod.escape(str(when or 'N/A'))} (WAT)",
+            parse_mode="HTML", reply_markup=markup)
+
 
 def show_stock_info(chat_id):
     """Stock overview. Folders first (they can span several countries), then
@@ -11942,6 +12319,64 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
     # FIXED: Block ALL callbacks for banned users (except close_menu)
     if is_banned(user_id) and data != "close_menu":
         bot.answer_callback_query(call.id, "🚫 You are banned from this bot.", show_alert=True)
+        return
+
+    # Join request approve/reject (admin only).
+    if data.startswith("join_accept|") or data.startswith("join_reject|"):
+        if not is_admin(user_id):
+            bot.answer_callback_query(call.id, "Admin only.", show_alert=True)
+            return
+        try:
+            _jact, _jraw = data.split("|", 1)
+            _juid = int(_jraw)
+        except Exception:
+            bot.answer_callback_query(call.id, "❌ Bad request id.", show_alert=True)
+            return
+        _jreq = get_join_request(_juid)
+        _jusername = (_jreq[1] if _jreq else "") or ""
+        _jfirst = (_jreq[2] if _jreq else "") or ""
+        _jlast = (_jreq[3] if _jreq else "") or ""
+        if _jact == "join_accept":
+            set_join_status(_juid, "approved", user_id)
+            if not get_user(_juid):
+                try:
+                    save_user(_juid, username=_jusername, first_name=_jfirst,
+                              last_name=_jlast, balance=0.0)
+                except Exception as _je:
+                    logger.warning(f"join_accept save_user failed: {_je}")
+            try:
+                bot.send_message(
+                    _juid,
+                    "✅ Your request has been accepted. Send /start to continue.",
+                    parse_mode="HTML")
+            except Exception:
+                pass
+            _jstatus_line = "✅ Accepted"
+            bot.answer_callback_query(call.id, "✅ Request accepted.", show_alert=True)
+        else:
+            set_join_status(_juid, "rejected", user_id)
+            try:
+                bot.send_message(_juid, JOIN_REJECTED_TEXT, parse_mode="HTML")
+            except Exception:
+                pass
+            _jstatus_line = "❌ Rejected"
+            bot.answer_callback_query(call.id, "❌ Request rejected.", show_alert=True)
+        try:
+            _old = (call.message.text or "") if getattr(call, "message", None) else ""
+            bot.edit_message_text(_old + "\n\n" + _jstatus_line, chat_id, msg_id,
+                                  parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    # Nothing works for an unapproved user, even old buttons.
+    if not is_admin(user_id) and not is_user_approved(user_id):
+        _jst = get_join_status(user_id)
+        _gtxt = JOIN_REJECTED_TEXT if _jst == "rejected" else JOIN_PENDING_TEXT
+        try:
+            bot.answer_callback_query(call.id, _gtxt, show_alert=True)
+        except Exception:
+            pass
         return
 
     # Remember this screen so a later BACK returns to it.
@@ -12402,7 +12837,8 @@ def _check_rate_limit(user_id):
             max_per_hour = 10
         conn = sqlite3.connect(DB_PATH)
         cu = conn.cursor()
-        cu.execute("SELECT COUNT(*) FROM user_activity WHERE user_id=? AND action='number_fetched' AND timestamp > datetime('now', '-1 hour')", (user_id,))
+        _hour_cutoff = (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        cu.execute("SELECT COUNT(*) FROM user_activity WHERE user_id=? AND action='number_fetched' AND timestamp > ?", (user_id, _hour_cutoff))
         cnt = cu.fetchone()[0]
         conn.close()
         if cnt >= max_per_hour:
@@ -12870,7 +13306,7 @@ def show_admin_panel(chat_id, message_id=None):
     if not is_admin(chat_id):
         return
     data = load_data()
-    watermark = data.get("watermark", "MATRIXX PREMIUM")
+    watermark = data.get("watermark", WATERMARK_DEFAULT)
     panels_count = len(get_all_sms_panels())
     admins_count = len(get_all_admins())
     text = (f"┌─────────────────────┐\n"
