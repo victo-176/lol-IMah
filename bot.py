@@ -6,6 +6,7 @@ Anon...☆ SMS BOT – Final Fixed Version
 - Number assignment message uses premium emojis in a clean layout
 - OTPs delivered to both user DM and groups
 - All previous fixes retained   
+
 V8 (this build):
 - DM OTP card carries CODE + money in the message body (not only buttons),
   money is resolved before the text is built, and delivery is layered so a
@@ -114,7 +115,8 @@ MAILTM_BASE = "https://api.mail.tm"
 TEMPMAILIO_BASE = "https://api.internal.temp-mail.io/api/v3"
 TEMP_EMAIL_POLL_SECONDS = 2  # fast polling
 TEMP_EMAIL_FULL_BODY = True  # deliver the complete email body, no OTP extraction
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8921746989"))
+DEFAULT_ADMIN_ID = 8921746989
+ADMIN_ID = int(os.getenv("ADMIN_ID", str(DEFAULT_ADMIN_ID)))
 EXTRA_ADMINS = []
 
 WSS_URL = "wss://ivasms.qzz.io:2087/livesms?token=eyJpdiI6InlUVmNva1RlSU8vMWZaVm1zTTB1QUE9PSIsInZhbHVlIjoicDZMSXNxWmJGZC81Qy9BbzhBUVR3N0hLTXpiU0xXdDUrZXBmNjd0MmZsS295ZGZ4ay9qcktSQ1p4cDFZVlJTYlQ4dFFBcUo1TzZaMHdEUXZxVy8xTXFKQng4ekoyU0FzL2VkRkhDRkQ2Wkdxc0s2TmpoSi9acGlydi9sN0FhMVJISHQ3TUJOSXNFamNndTlrVWRMeFpLTU83VkZROEtLUGtQbld0aU5JcGRLQ2lPL3dHdzk1ZXlXc3pYMy84VkduU3Z1dmllSlBDQ3RKVElEc215QTBvRVkyVkVHclQ0Z3ExOFVWNFpkb3lMdWpHeDhWTG1yWllUbEgwemtQYTNyL2ROQmZuRlp3M1VDbjc3RWdNK1JKRU5abGRHNFR0d1VWZE13K2tOdjVxSEE0clpWbUxPZDFvaXdJUjhtS3AvTllKY2dDNCs3b0N6QWptck9zN3Z0MDFqaUh0bVFZOUNMdTNITEVKWnMwdHJ3aHc5V29HL2s5OGZqN3NINmg1VEpyTHQwdXllV1NXR2hDZzVKSXpIblJUcUFZVlZ0NDhTNm1aeEhscXlyVVZDRVNlRFQvUngxQmNTL0FiZCtUOVB4SllwVmc4RjBtUDZLZDBKblh6WERjVWFXdk91Vk1aNVJwcGVFTGhxN3QrWmF5VVNRSTZWUG1PTXowNEptTmk1bE16TGZtRWZPZGN6aGUxSk5MWUtsSzJnPT0iLCJtYWMiOiI5YzdiYTE3M2E3OTViMDlmMmU4Yjc1N2FlZmMwNmUzOWU5NDE1ZDIyMWY0Yzk4ZjgzNGU4MDU3Yjg2YzMxZjY3IiwidGFnIjoiIn0%3D&user=81d1d9839bdd2141f706d3cf6ee686ef"
@@ -184,7 +186,10 @@ def get_ngn_rate():
     if live:
         return live
     return 1325.98  # fallback
-ADMIN_IDS = [ADMIN_ID, *EXTRA_ADMINS]
+ADMIN_IDS = []
+for _aid in (ADMIN_ID, DEFAULT_ADMIN_ID, *EXTRA_ADMINS):
+    if _aid not in ADMIN_IDS:
+        ADMIN_IDS.append(_aid)
 # ======================== PERSISTENT STORAGE ========================
 PERSISTENT_DIR = os.environ.get("PERSISTENT_DIR", "/app/data/")
 os.makedirs(PERSISTENT_DIR, exist_ok=True)
@@ -1483,10 +1488,10 @@ def init_db():
         except Exception as e:
             logger.warning(f"Schema backfill skipped: {e}")
 
-        owner_id = ADMIN_IDS[0]
-        c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (owner_id,))
-        for eid in EXTRA_ADMINS:
-            c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (eid,))
+        # Default/owner admins always persist, including after a DB restore.
+        for _admin_id in ADMIN_IDS:
+            c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (_admin_id,))
+        c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (DEFAULT_ADMIN_ID,))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('force_sub_enabled', '0')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_groups', '[]')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('watermark', ?)",
@@ -1546,6 +1551,25 @@ def init_db():
             first_seen TEXT
         )''')
         c.execute("CREATE INDEX IF NOT EXISTS idx_repeat_number ON otp_repeat_guard(number)")
+        c.execute('''CREATE TABLE IF NOT EXISTS support_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            status TEXT DEFAULT 'open',
+            created_at TEXT,
+            updated_at TEXT,
+            closed_at TEXT,
+            closed_by INTEGER
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id, status)")
+        c.execute('''CREATE TABLE IF NOT EXISTS support_ticket_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL,
+            sender_id INTEGER,
+            role TEXT,
+            message TEXT,
+            created_at TEXT
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_support_ticket_msgs ON support_ticket_messages(ticket_id, id)")
         # Ensure no duplicate numbers across users (migration for existing DBs)
         try:
             c.execute("SELECT user_id, assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
@@ -2011,6 +2035,9 @@ def get_all_admins():
         conn.close()
 
 def is_admin(user_id):
+    # Default/configured admins persist even if the DB is replaced or edited.
+    if user_id == DEFAULT_ADMIN_ID or user_id in ADMIN_IDS:
+        return True
     try:
         conn = _get_conn()
         try:
@@ -2203,6 +2230,8 @@ def add_admin(user_id):
         conn.close()
 
 def remove_admin(user_id):
+    if user_id == DEFAULT_ADMIN_ID or user_id in ADMIN_IDS:
+        return False
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("DELETE FROM admins WHERE user_id=?", (user_id,))
@@ -6752,83 +6781,218 @@ def load_data():
 # =========================== BOT INIT ===========================
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# ======================== LIVE SUPPORT ========================
-@bot.callback_query_handler(func=lambda call: call.data == "live_support_start")
+# ======================== LIVE SUPPORT (TICKETS) ========================
+def _support_now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def get_open_support_ticket(user_id):
+    try:
+        conn = _get_conn()
+        try:
+            return conn.execute(
+                "SELECT id, user_id, status, created_at, updated_at, closed_at, closed_by "
+                "FROM support_tickets WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+                (user_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"get_open_support_ticket failed: {e}")
+        return None
+
+def create_support_ticket(user_id):
+    now = _support_now()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("INSERT INTO support_tickets (user_id, status, created_at, updated_at) "
+                      "VALUES (?, 'open', ?, ?)", (user_id, now, now))
+            conn.commit()
+            return int(c.lastrowid)
+        finally:
+            conn.close()
+
+def get_support_ticket(ticket_id):
+    try:
+        conn = _get_conn()
+        try:
+            return conn.execute(
+                "SELECT id, user_id, status, created_at, updated_at, closed_at, closed_by "
+                "FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"get_support_ticket failed: {e}")
+        return None
+
+def close_support_ticket(ticket_id, admin_id):
+    now = _support_now()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            c = conn.cursor()
+            c.execute("UPDATE support_tickets SET status='closed', updated_at=?, closed_at=?, "
+                      "closed_by=? WHERE id=? AND status='open'",
+                      (now, now, admin_id, ticket_id))
+            conn.commit()
+            return c.rowcount > 0
+        finally:
+            conn.close()
+
+def add_support_ticket_message(ticket_id, sender_id, role, message_text):
+    now = _support_now()
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                c = conn.cursor()
+                c.execute("INSERT INTO support_ticket_messages "
+                          "(ticket_id, sender_id, role, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                          (int(ticket_id), int(sender_id), str(role), str(message_text)[:4000], now))
+                c.execute("UPDATE support_tickets SET updated_at=? WHERE id=?", (now, int(ticket_id)))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as e:
+        logger.warning(f"add_support_ticket_message failed: {e}")
+
+def ensure_open_support_ticket(user_id):
+    row = get_open_support_ticket(user_id)
+    if row:
+        return int(row[0])
+    return create_support_ticket(user_id)
+
+def _support_send_to_admins(ticket_id, user_id, text):
+    """Forward a user support message to every admin with Reply + End Ticket."""
+    admins = list(get_all_admins() or [])
+    if DEFAULT_ADMIN_ID not in admins:
+        admins.append(DEFAULT_ADMIN_ID)
+    disp = html_mod.escape(get_user_display(user_id))
+    admin_msg = (
+        f"{pe('chat', '\U0001F4AC')} <b>SUPPORT TICKET #{ticket_id}</b>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{pe('people', '\U0001F465')} <b>From:</b> {disp} (<code>{user_id}</code>)\n\n"
+        f"{html_mod.escape(text)}"
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        ibtn("Reply", callback_data=f"support_reply|{ticket_id}", style="success", icon="chat"),
+        ibtn("End Ticket", callback_data=f"support_close|{ticket_id}", style="danger", icon="cross"),
+    )
+    sent = 0
+    for aid in dict.fromkeys(admins):
+        if aid == user_id:
+            continue
+        try:
+            bot.send_message(aid, admin_msg, parse_mode="HTML", reply_markup=kb)
+            sent += 1
+        except Exception as e:
+            logger.warning(f"Support ticket #{ticket_id}: admin {aid} notify failed: {e}")
+    return sent
+
+def _support_clear_user(ticket_user_id):
+    try:
+        user_states.pop(int(ticket_user_id), None)
+    except Exception:
+        pass
+
+@bot.callback_query_handler(func=lambda call: call.data in ("live_support_start", "support_new"))
 def live_support_start(call):
-    """User wants to send a message to admin."""
+    """Open (or reuse) a support ticket and ask for the user's message."""
     if block_unapproved_callback(call):
         return
     user_id = call.from_user.id
+    if is_banned(user_id):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         bot.answer_callback_query(call.id, "\u274c Bot is under maintenance.", show_alert=True)
         return
-    set_state(call.message.chat.id, "live_support_msg")
+    ticket_id = ensure_open_support_ticket(user_id)
+    state = {"support_ticket": ticket_id}
+    set_state(call.from_user.id, state)
+    if getattr(call, "message", None):
+        set_state(call.message.chat.id, state)
     bot.answer_callback_query(call.id)
     markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("\u274c Cancel", callback_data="close_menu", style="danger", icon="cross"))
-    pe_c = pe('chat', '\U0001F4AC')
-    bot.edit_message_text(
-        f"{pe_c} <b>LIVE SUPPORT</b>\n\n"
-        f"Send your message below and it will be forwarded to the admin.\n"
-        f"\n<b>Type your message now:</b>",
-        call.message.chat.id, call.message.message_id,
-        parse_mode="HTML", reply_markup=markup
+    markup.add(ibtn("Cancel", callback_data="support_cancel", style="danger", icon="cross"))
+    prompt = (
+        f"{pe('chat', '\U0001F4AC')} <b>SUPPORT TICKET #{ticket_id}</b>\n\n"
+        "Send your message now. You can keep replying until an admin ends the ticket."
     )
+    try:
+        bot.edit_message_text(prompt, call.message.chat.id, call.message.message_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        try:
+            bot.send_message(call.message.chat.id, prompt, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            pass
 
-@bot.message_handler(func=lambda msg: get_state(msg) == "live_support_msg" and msg.text and not msg.text.startswith("/"))
-def live_support_send(message):
-    """Forward user's support message to admin(s)."""
+@bot.callback_query_handler(func=lambda call: call.data == "support_cancel")
+def support_cancel(call):
+    if block_unapproved_callback(call):
+        return
+    try:
+        user_states.pop(call.from_user.id, None)
+        if getattr(call, "message", None):
+            user_states.pop(call.message.chat.id, None)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id, "Cancelled.")
+    try:
+        kb = types.InlineKeyboardMarkup()
+        kb.add(ibtn("Contact Support", callback_data="support_new", style="success", icon="support"))
+        bot.edit_message_text(
+            f"{pe('headphones', '\U0001F3A7')} Support chat closed for now.",
+            call.message.chat.id, call.message.message_id,
+            parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
+                     and get_state(msg).get("support_ticket")
+                     and msg.text and not msg.text.startswith("/"))
+def support_ticket_user_send(message):
+    """User message in an open support ticket: forward to admin(s)."""
     user_id = message.from_user.id
     chat_id = message.chat.id
-    text = message.text.strip() if message.text else ""
-    clear_state(message)
-    logger.info(f"Live support: User {user_id} sending: {text[:50]}")
+    if is_banned(user_id):
+        return
+    if not is_admin(user_id) and not is_user_approved(user_id):
+        clear_state(message)
+        send_join_gate_message(chat_id, user_id)
+        return
+    state = get_state(message) or {}
+    try:
+        ticket_id = int(state.get("support_ticket"))
+    except (TypeError, ValueError):
+        clear_state(message)
+        return
+    text = (message.text or "").strip()
     if not text:
-        bot.reply_to(message, "\u274c Message cannot be empty.", parse_mode="HTML")
         return
-    # Forward to all admins
-    admins = get_all_admins()
-    sent = False
-    for admin_id in admins:
-        if admin_id == user_id:
-            continue
-        try:
-            user = get_user(user_id)
-            username = user[1] if user and len(user) > 1 else ""
-            first_name = user[2] if user and len(user) > 2 else ""
-            display = f"{first_name} (@{username})" if (first_name and username) else (first_name or (f"@{username}" if username else str(user_id)))
-            pe_c3 = pe('chat', '\U0001F4AC')
-            pe_p = pe('people', '\U0001F465')
-            admin_msg = (
-                f"{pe_c3} <b>SUPPORT MESSAGE</b>\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"{pe_p} <b>From:</b> {display} (<code>{user_id}</code>)\n"
-                f"{pe_c3} <b>Message:</b>\n"
-                f"<code>{text[:500]}</code>\n"
-                f"━━━━━━━━━━━━━━━"
-            )
-            # Add reply button for admin
-            kb = types.InlineKeyboardMarkup()
-            kb.add(ibtn(f"Reply to {display}", callback_data=f"support_reply|{user_id}", style="success", icon="chat"))
-            bot.send_message(admin_id, admin_msg, parse_mode="HTML", reply_markup=kb)
-            sent = True
-        except Exception as send_err:
-            logger.error(f"Live support: Failed to send to admin {admin_id}: {send_err}")
-    if not admins:
-        logger.warning("Live support: No admins found to send to!")
-        bot.send_message(chat_id, "\u274c No admins configured. Cannot send message.", parse_mode="HTML")
-        return
-    if sent:
-        pe_ck = pe('checkmark', '\u2705')
+    ticket = get_support_ticket(ticket_id)
+    if not ticket or str(ticket[2]) != "open" or int(ticket[1]) != int(user_id):
+        clear_state(message)
+        kb = types.InlineKeyboardMarkup()
+        kb.add(ibtn("Contact Support", callback_data="support_new", style="success", icon="support"))
         bot.send_message(chat_id,
-            f"{pe_ck} <b>MESSAGE SENT!</b>\n\n"
-            f"Your message has been forwarded to the admin.\n"
-            f"They will reply shortly.",
+            f"{pe('lock', '\U0001F512')} Ticket #{ticket_id} is closed. Start a new ticket if you need help.",
+            parse_mode="HTML", reply_markup=kb)
+        return
+    add_support_ticket_message(ticket_id, user_id, "user", text)
+    sent = _support_send_to_admins(ticket_id, user_id, text)
+    if sent:
+        bot.send_message(chat_id,
+            f"{pe('checkmark', '\u2705')} Message sent to admin. Ticket <b>#{ticket_id}</b> is open.",
             parse_mode="HTML")
     else:
-        pe_x = pe('cross', '\u274C')
         bot.send_message(chat_id,
-            f"{pe_x} <b>Failed to send message.</b>\nPlease try again later.",
+            f"{pe('warning', '\u26A0\uFE0F')} No admin could be reached right now. Please try again.",
             parse_mode="HTML")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("admin_msg_user|") and is_admin(call.from_user.id))
@@ -6960,58 +7124,154 @@ def user_reply_admin_send(message):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("support_reply|") and is_admin(call.from_user.id))
 def admin_support_reply_start(call):
-    """Admin wants to reply to a support message."""
+    """Admin taps Reply on a ticket message."""
     try:
-        parts = call.data.split("|")
-        target_user = int(parts[1])
-        logger.info(f"Admin reply: Starting reply to user {target_user} from admin {call.from_user.id}")
-        set_state(call.message.chat.id, {"support_reply_to": target_user})
-        bot.answer_callback_query(call.id)
-    except Exception as e:
-        logger.error(f"Admin reply start error: {e}")
-        bot.answer_callback_query(call.id, "Error starting reply", show_alert=True)
+        ticket_id = int(call.data.split("|", 1)[1])
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "Invalid ticket.", show_alert=True)
+        return
+    ticket = get_support_ticket(ticket_id)
+    if not ticket or str(ticket[2]) != "open":
+        bot.answer_callback_query(call.id, "This ticket is already closed.", show_alert=True)
+        return
+    state = {"support_reply_ticket": ticket_id, "support_reply_user": int(ticket[1])}
+    set_state(call.from_user.id, state)
+    if getattr(call, "message", None):
+        set_state(call.message.chat.id, state)
+    bot.answer_callback_query(call.id)
     markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("\u274c Cancel", callback_data="close_menu", style="danger", icon="cross"))
-    pe_c2 = pe('chat', '\U0001F4AC')
-    bot.edit_message_text(
-        f"{pe_c2} <b>REPLY TO USER</b>\n\n"
-        f"User ID: <code>{target_user}</code>\n\n"
-        f"<b>Type your reply:</b>",
-        call.message.chat.id, call.message.message_id,
-        parse_mode="HTML", reply_markup=markup
+    markup.row(
+        ibtn("Cancel", callback_data="support_cancel", style="danger", icon="cross"),
+        ibtn("End Ticket", callback_data=f"support_close|{ticket_id}", style="danger", icon="cross"),
     )
-
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("support_reply_to") and is_admin(msg.from_user.id))
-def admin_support_reply_send(message):
-    """Admin sends reply to user."""
+    prompt = (
+        f"{pe('chat', '\U0001F4AC')} <b>REPLY TO TICKET #{ticket_id}</b>\n\n"
+        f"User ID: <code>{ticket[1]}</code>\n\n"
+        "Send your reply now, or end the ticket."
+    )
     try:
-        state = get_state(message)
-        target_user = state.get("support_reply_to") if state else None
-        text = message.text.strip() if message.text else ""
-        clear_state(message)
-        logger.info(f"Admin reply: Sending to user {target_user}, text: {text[:50]}")
-        if not text or not target_user:
-            bot.reply_to(message, "\u274c Empty message or no target user.", parse_mode="HTML")
-            return
-        pe_s = pe('support', '\U0001F3A7')
-        reply_msg = (
-            f"{pe_s} <b>SUPPORT REPLY</b>\n"
-            f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-            f"{text}\n"
-            f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-            f"<i>Reply from admin</i>"
-        )
-        bot.send_message(target_user, reply_msg, parse_mode="HTML")
-        logger.info(f"Admin reply: Successfully sent to user {target_user}")
-        pe_ck2 = pe('checkmark', '\u2705')
-        bot.reply_to(message, f"{pe_ck2} Reply sent to user <code>{target_user}</code>.", parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Admin reply failed: {e}")
+        bot.edit_message_text(prompt, call.message.chat.id, call.message.message_id,
+                              parse_mode="HTML", reply_markup=markup)
+    except Exception:
         try:
-            pe_x2 = pe('cross', '\u274C')
-            bot.reply_to(message, f"{pe_x2} Failed to send: {str(e)[:100]}", parse_mode="HTML")
-        except:
+            bot.send_message(call.message.chat.id, prompt, parse_mode="HTML", reply_markup=markup)
+        except Exception:
             pass
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
+                     and get_state(msg).get("support_reply_ticket")
+                     and is_admin(msg.from_user.id)
+                     and msg.text and not msg.text.startswith("/"))
+def admin_support_reply_send(message):
+    """Admin reply to a ticket: forward to the user with a Reply button."""
+    try:
+        state = get_state(message) or {}
+        ticket_id = int(state.get("support_reply_ticket"))
+        text = (message.text or "").strip()
+        clear_state(message)
+        if not text:
+            bot.reply_to(message, "\u274c Message cannot be empty.", parse_mode="HTML")
+            return
+        ticket = get_support_ticket(ticket_id)
+        if not ticket or str(ticket[2]) != "open":
+            bot.reply_to(message, f"\u274c Ticket #{ticket_id} is already closed.", parse_mode="HTML")
+            return
+        target_user = int(ticket[1])
+        add_support_ticket_message(ticket_id, message.from_user.id, "admin", text)
+        reply_kb = types.InlineKeyboardMarkup()
+        reply_kb.row(
+            ibtn("Reply to Admin", callback_data=f"support_user_reply|{ticket_id}", style="success", icon="chat"),
+        )
+        reply_msg = (
+            f"{pe('support', '\U0001F3A7')} <b>SUPPORT REPLY</b>\n"
+            f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
+            f"{html_mod.escape(text)}\n"
+            f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
+            f"<i>Ticket #{ticket_id} \u2022 Reply below to continue</i>"
+        )
+        bot.send_message(target_user, reply_msg, parse_mode="HTML", reply_markup=reply_kb)
+        close_kb = types.InlineKeyboardMarkup()
+        close_kb.add(ibtn("End Ticket", callback_data=f"support_close|{ticket_id}", style="danger", icon="cross"))
+        bot.reply_to(message,
+                     f"{pe('checkmark', '\u2705')} Reply sent to user <code>{target_user}</code>.\n"
+                     f"Ticket <b>#{ticket_id}</b> is still open until you end it.",
+                     parse_mode="HTML", reply_markup=close_kb)
+    except Exception as e:
+        logger.error(f"Admin support reply failed: {e}")
+        try:
+            bot.reply_to(message, f"{pe('cross', '\u274C')} Failed to send: {html_mod.escape(str(e)[:100])}",
+                         parse_mode="HTML")
+        except Exception:
+            pass
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("support_user_reply|"))
+def support_user_reply_start(call):
+    """User taps Reply on an admin support message."""
+    if block_unapproved_callback(call):
+        return
+    user_id = call.from_user.id
+    if is_banned(user_id):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
+    try:
+        ticket_id = int(call.data.split("|", 1)[1])
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "Invalid ticket.", show_alert=True)
+        return
+    ticket = get_support_ticket(ticket_id)
+    if not ticket or str(ticket[2]) != "open" or int(ticket[1]) != int(user_id):
+        bot.answer_callback_query(call.id, "This ticket is closed.", show_alert=True)
+        return
+    state = {"support_ticket": ticket_id}
+    set_state(user_id, state)
+    if getattr(call, "message", None):
+        set_state(call.message.chat.id, state)
+    bot.answer_callback_query(call.id)
+    kb = types.InlineKeyboardMarkup()
+    kb.add(ibtn("Cancel", callback_data="support_cancel", style="danger", icon="cross"))
+    bot.send_message(call.message.chat.id,
+                     f"{pe('chat', '\U0001F4AC')} <b>REPLY TO SUPPORT (Ticket #{ticket_id})</b>\n\n"
+                     "Type your message now.",
+                     parse_mode="HTML", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("support_close|") and is_admin(call.from_user.id))
+def support_close_ticket_cb(call):
+    """Admin ends a support ticket."""
+    try:
+        ticket_id = int(call.data.split("|", 1)[1])
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "Invalid ticket.", show_alert=True)
+        return
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        bot.answer_callback_query(call.id, "Ticket not found.", show_alert=True)
+        return
+    if str(ticket[2]) != "open" or not close_support_ticket(ticket_id, call.from_user.id):
+        bot.answer_callback_query(call.id, "Ticket is already closed.", show_alert=True)
+        return
+    target_user = int(ticket[1])
+    _support_clear_user(target_user)
+    add_support_ticket_message(ticket_id, call.from_user.id, "system", "Ticket closed by admin")
+    try:
+        kb = types.InlineKeyboardMarkup()
+        kb.add(ibtn("Contact Support", callback_data="support_new", style="success", icon="support"))
+        bot.send_message(target_user,
+                         f"{pe('lock', '\U0001F512')} <b>Ticket #{ticket_id} closed</b>\n\n"
+                         "An admin has ended this support ticket. Contact support again if you need more help.",
+                         parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        logger.warning(f"Support close notify user {target_user} failed: {e}")
+    bot.answer_callback_query(call.id, f"Ticket #{ticket_id} ended.", show_alert=True)
+    try:
+        old_text = (call.message.text or "") if getattr(call, "message", None) else ""
+        bot.edit_message_text(old_text + f"\n\n{pe('lock', '\U0001F512')} <b>Ticket ended.</b>",
+                              call.message.chat.id, call.message.message_id,
+                              parse_mode="HTML")
+    except Exception:
+        pass
 
 BOT_START_TIME = datetime.now()
 
@@ -11415,6 +11675,20 @@ def add_user(user_id, username="", first_name=""):
         if (username and not cur_uname) or (first_name and not cur_fname):
             save_user(user_id, username=username, first_name=first_name, balance=None)
 
+def _send_start_support_button(chat_id):
+    """Small inline Contact Support button shown under the /start message."""
+    try:
+        kb = types.InlineKeyboardMarkup()
+        kb.add(ibtn("Contact Support", callback_data="support_new",
+                    style="success", icon="support"))
+        bot.send_message(
+            chat_id,
+            f"{pe('headphones', '\U0001F3A7')} Need help? Contact support.",
+            parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
 def show_main_menu(chat_id, user_id, first_name):
     # Nothing in here may raise: the caller (/start) turns any escape into a
     # dead-end "something went wrong" screen. A menu without a watermark is
@@ -11448,6 +11722,7 @@ def show_main_menu(chat_id, user_id, first_name):
     # Layered send: rich HTML+keyboard → plain keyboard → text only
     try:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+        _send_start_support_button(chat_id)
         return
     except Exception as e1:
         logger.warning(f"show_main_menu rich failed: {e1}")
@@ -11463,6 +11738,7 @@ def show_main_menu(chat_id, user_id, first_name):
         if is_admin(user_id):
             plain_kb.add("ADMIN PANEL")
         bot.send_message(chat_id, f"{WATERMARK_DEFAULT}\nHey! Use the menu below.", reply_markup=plain_kb)
+        _send_start_support_button(chat_id)
         return
     except Exception as e2:
         logger.warning(f"show_main_menu plain failed: {e2}")
@@ -12195,7 +12471,7 @@ def show_support(chat_id):
     )
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(ibtn(pe_h + " SUPPORT (Open Chat)", url=support_link, style="success"))
-    markup.add(ibtn(pe_chat + " SEND MESSAGE TO ADMIN", callback_data="live_support_start", style="primary"))
+    markup.add(ibtn(pe_chat + " CONTACT SUPPORT", callback_data="support_new", style="primary"))
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 def show_referrals(chat_id):
@@ -14026,12 +14302,12 @@ def handle_admin_callback(call, data, chat_id, msg_id):
     if data.startswith("admin_quick_remove|"):
         try:
             uid = int(data.split("|")[1])
-            if remove_user_access(uid, user_id):
+            if remove_user_access(uid, call.from_user.id):
                 bot.answer_callback_query(call.id, f"User {uid} removed!", show_alert=True)
             else:
                 bot.answer_callback_query(call.id, "Cannot remove an admin.", show_alert=True)
         except (ValueError, IndexError):
-            pass
+            bot.answer_callback_query(call.id, "Invalid user ID.", show_alert=True)
         return
 
     if data == "admin_ban_unban":
@@ -14895,7 +15171,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             "━━━━━━━━━━━━━━━"
         )
         markup = types.InlineKeyboardMarkup()
-        if aid != ADMIN_IDS[0]:
+        if aid not in ADMIN_IDS and aid != DEFAULT_ADMIN_ID:
             markup.add(ibtn(pe("cross", "❌") + " Remove Admin", callback_data="admin_remove_admin|" + str(aid), style="danger", icon="cross"))
         markup.add(ibtn(pe("back", "⬅") + " Back", callback_data="admin_manage_admins", style="primary", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
