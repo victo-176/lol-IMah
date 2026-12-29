@@ -1180,6 +1180,107 @@ def init_db():
     with _db_lock:
         conn = _get_conn()
         c = conn.cursor()
+        # Heal databases imported from another bot (e.g. an upload whose
+        # `users` table keys on chat_id and stores admin status in is_admin).
+        # Foreign schemas are rebuilt into this bot's own schema so NOT NULL
+        # constraints and column names stop breaking inserts; native schemas
+        # are only column-renamed below.
+        _foreign_admin_ids = []
+        try:
+            _ucols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        except Exception:
+            _ucols = []
+        if "chat_id" in _ucols:
+            try:
+                _foreign_admin_ids = [r[0] for r in c.execute(
+                    "SELECT chat_id FROM users WHERE is_admin IN (1, '1', 'true', 'True')")]
+            except Exception:
+                _foreign_admin_ids = []
+            try:
+                c.execute('''CREATE TABLE IF NOT EXISTS users_new (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    country_code TEXT,
+                    assigned_number TEXT,
+                    is_banned INTEGER DEFAULT 0,
+                    private_combo_country TEXT,
+                    join_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    balance REAL DEFAULT 0.0,
+                    remove_cc INTEGER DEFAULT 0
+                )''')
+                c.execute("""INSERT OR IGNORE INTO users_new
+                    (user_id, username, first_name, is_banned, balance,
+                     join_date, last_active)
+                    SELECT chat_id, username, first_name,
+                           COALESCE(is_banned, 0), COALESCE(balance, 0.0),
+                           COALESCE(created_at, CURRENT_TIMESTAMP),
+                           COALESCE(last_seen_at, CURRENT_TIMESTAMP)
+                    FROM users""")
+                c.execute("DROP TABLE users")
+                c.execute("ALTER TABLE users_new RENAME TO users")
+                logger.info("Schema heal: rebuilt users from foreign schema")
+            except Exception as _e:
+                logger.warning(f"Schema heal users rebuild failed: {_e}")
+
+        # Foreign withdrawal_requests: rebuild into this bot's schema.
+        try:
+            _wcols = [r[1] for r in c.execute("PRAGMA table_info(withdrawal_requests)")]
+        except Exception:
+            _wcols = []
+        if "chat_id" in _wcols:
+            try:
+                c.execute('''CREATE TABLE IF NOT EXISTS withdrawal_requests_new (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER,
+                    amount REAL,
+                    status TEXT,
+                    payment_method TEXT,
+                    phone TEXT,
+                    full_name TEXT,
+                    address TEXT,
+                    admin_id INTEGER,
+                    admin_reason TEXT,
+                    processed_at TIMESTAMP,
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )''')
+                c.execute("""INSERT OR IGNORE INTO withdrawal_requests_new
+                    (id, user_id, amount, status, payment_method, address,
+                     admin_id, processed_at, timestamp)
+                    SELECT id, chat_id, amount, status, method, address,
+                           reviewed_by, reviewed_at, created_at
+                    FROM withdrawal_requests""")
+                c.execute("DROP TABLE withdrawal_requests")
+                c.execute("ALTER TABLE withdrawal_requests_new RENAME TO withdrawal_requests")
+                logger.info("Schema heal: rebuilt withdrawal_requests from foreign schema")
+            except Exception as _e:
+                logger.warning(f"Schema heal withdrawal_requests rebuild failed: {_e}")
+
+        _legacy_renames = {
+            "users": [("chat_id", "user_id")],
+            "claims": [("chat_id", "user_id")],
+            "transactions": [("chat_id", "user_id")],
+            "withdrawal_requests": [("chat_id", "user_id")],
+            "admin_logs": [("admin_chat_id", "admin_id")],
+        }
+        for _tbl, _renames in _legacy_renames.items():
+            try:
+                _cols = {r[1] for r in c.execute(f"PRAGMA table_info({_tbl})")}
+            except Exception:
+                _cols = set()
+            if not _cols:
+                continue
+            for _old, _new in _renames:
+                if _old in _cols and _new not in _cols:
+                    try:
+                        c.execute(f"ALTER TABLE {_tbl} RENAME COLUMN {_old} TO {_new}")
+                        logger.info(f"Schema heal: renamed {_tbl}.{_old} -> {_new}")
+                        _cols.add(_new)
+                        _cols.discard(_old)
+                    except Exception as _e:
+                        logger.warning(f"Schema heal rename failed {_tbl}.{_old}: {_e}")
         c.execute('''CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
             username TEXT,
@@ -1475,6 +1576,23 @@ def init_db():
         except Exception as e:
             logger.warning(f"Schema backfill skipped: {e}")
 
+        # Heal an imported users table that stored admin status in an
+        # is_admin column instead of the admins table.
+        try:
+            _ucols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
+            if "is_admin" in _ucols and "user_id" in _ucols:
+                c.execute("INSERT OR IGNORE INTO admins (user_id) "
+                          "SELECT user_id FROM users "
+                          "WHERE user_id IS NOT NULL "
+                          "AND (is_admin = 1 OR is_admin = '1' OR is_admin = 'true' OR is_admin = 'True')")
+        except Exception as _e:
+            logger.warning(f"is_admin -> admins heal failed: {_e}")
+        # Foreign-schema admins captured before the users table was rebuilt.
+        for _aid in _foreign_admin_ids:
+            try:
+                c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (_aid,))
+            except Exception:
+                pass
         # Default/owner admins always persist, including after a DB restore.
         for _admin_id in ADMIN_IDS:
             c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (_admin_id,))
@@ -2121,7 +2239,7 @@ def temp_admin_remaining(user_id):
 BACKUP_DIR = os.path.join(PERSISTENT_DIR, "backups")
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
-REQUIRED_DB_TABLES = ("users", "admins", "bot_settings")
+REQUIRED_DB_TABLES = ("users",)
 
 def db_stats():
     """Row counts per table, for the admin overview."""
