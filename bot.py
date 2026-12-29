@@ -2047,15 +2047,22 @@ def create_join_request(user_id, username="", first_name="", last_name=""):
 
 
 def set_join_status(user_id, status, admin_id=None):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _db_lock:
         conn = _get_conn()
         try:
             c = conn.cursor()
+            # Make sure a row exists so a removed user can be approved again
+            # (and so status updates never silently no-op on a missing row).
+            c.execute(
+                "INSERT OR IGNORE INTO join_requests "
+                "(user_id, username, first_name, last_name, status, requested_at) "
+                "VALUES (?, '', '', '', 'pending', ?)",
+                (user_id, now))
             c.execute(
                 "UPDATE join_requests SET status=?, processed_at=?, processed_by=? "
                 "WHERE user_id=?",
-                (status, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                 admin_id, user_id))
+                (status, now, admin_id, user_id))
             conn.commit()
         finally:
             conn.close()
@@ -2485,6 +2492,8 @@ def remove_user_access(user_id, admin_id=None):
     """Revoke a user's access (reject their join request and free their number)."""
     if is_admin(user_id):
         return False
+    # Always (re)create/refresh the join request so a removed user can be
+    # added back later via /add or the Accept button.
     req = get_join_request(user_id)
     if not req:
         try:
@@ -11540,11 +11549,40 @@ def cancel_handler(message):
         return
     user_states.pop(chat_id, None)
     user_states.pop(user_id, None)
+    try:
+        clear_state(message)
+    except Exception:
+        pass
     # Fixed: maintenance check for /cancel
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         bot.send_message(chat_id, "\u274c Bot is under maintenance. Please try again later.", parse_mode="HTML")
         return
     show_main_menu(chat_id, user_id, message.from_user.first_name)
+
+
+@bot.message_handler(commands=['admin'])
+def admin_command(message):
+    """Admin only: open the admin panel."""
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    if is_banned(user_id):
+        return
+    if not is_admin(user_id):
+        try:
+            bot.reply_to(message, "Admin only.", parse_mode="HTML")
+        except Exception:
+            try:
+                bot.send_message(chat_id, "Admin only.", parse_mode="HTML")
+            except Exception:
+                pass
+        return
+    if get_setting('maintenance') == '1' and not is_admin(user_id):
+        bot.send_message(chat_id, "\u274c Bot is under maintenance. Please try again later.", parse_mode="HTML")
+        return
+    try:
+        show_admin_panel(chat_id)
+    except Exception as e:
+        logger.warning(f"admin_command failed: {e}")
 
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
