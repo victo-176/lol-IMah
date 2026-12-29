@@ -202,7 +202,11 @@ def _get_conn():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        # DELETE journal mode keeps the whole database in one file (no -wal/-shm
+        # sidecars), so a copied/uploaded DB file is never incomplete or
+        # malformed. WAL sidecars were the source of "database image is
+        # malformed" errors when only the .db file was copied or uploaded.
+        conn.execute("PRAGMA journal_mode=DELETE")
     except Exception as e:
         logger.warning(f"sqlite pragma skipped: {e}")
     return conn
