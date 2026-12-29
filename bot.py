@@ -1758,7 +1758,7 @@ def toggle_sms_panel(panel_id):
         conn.close()
     # Start or stop the forwarder thread
     panel = get_sms_panel(panel_id)
-    if panel and panel[6]:  # enabled
+    if panel and len(panel) > 6 and panel[6]:  # enabled
         try:
             start_panel_forwarder(panel_id)
         except Exception as e:
@@ -1892,7 +1892,7 @@ def get_join_status(user_id):
         if is_admin(user_id):
             return "approved"
         row = get_join_request(user_id)
-        if row:
+        if row and len(row) > 4:
             return str(row[4] or "pending")
         if get_user(user_id):
             return "approved"  # users from before this feature stay allowed
@@ -2247,8 +2247,10 @@ def get_user_display(user_id):
     try:
         u = get_user(user_id)
         if u:
-            name = (u[2] or "").strip()
-            uname = (u[1] or "").strip()
+            name = (u[2] if len(u) > 2 else "") or ""
+            name = str(name).strip()
+            uname = (u[1] if len(u) > 1 else "") or ""
+            uname = str(uname).strip()
             if name and uname:
                 return f"{name} (@{uname})"
             if uname:
@@ -2321,7 +2323,13 @@ def toggle_remove_cc(user_id):
     return new_val
 
 def is_banned(user_id):
-    """Banned flag read by column name (index 6 breaks on older schemas)."""
+    """Banned flag read by column name (index 6 breaks on older schemas).
+
+    Configured admins can never be treated as banned, so a restored database
+    cannot lock the owner out of the bot.
+    """
+    if is_admin(user_id):
+        return False
     try:
         conn = _get_conn()
         try:
@@ -15240,6 +15248,16 @@ def handle_db_restore_file(message):
     # works right away instead of dying with "no such column".
     try:
         init_db()
+        # Never let a restored backup keep an admin banned or unregistered.
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                for _aid in ADMIN_IDS:
+                    conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (_aid,))
+                    conn.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (_aid,))
+                conn.commit()
+            finally:
+                conn.close()
     except Exception as e:
         logger.error(f"Post-restore schema heal failed: {e}")
 
