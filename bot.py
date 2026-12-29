@@ -13972,8 +13972,8 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             try:
                 u = get_user(uid)
                 if u:
-                    fname = u[2] or ""
-                    uname_db = u[1] or ""
+                    fname = (u[2] if len(u) > 2 else "") or ""
+                    uname_db = (u[1] if len(u) > 1 else "") or ""
                     user_names[uid] = fname if fname else (f"@{uname_db}" if uname_db else "User")
                 else:
                     user_names[uid] = "User"
@@ -15202,10 +15202,15 @@ def handle_db_restore_file(message):
         bot.reply_to(message, f"{pe('cross', '❌')} Only the bot owner can restore the database.", parse_mode="HTML")
         return
 
-    name = doc.file_name or ""
-    if not name.lower().endswith((".db", ".sqlite", ".sqlite3", ".db3")):
-        bot.reply_to(message, f"{pe('cross', '❌')} Send a <code>.db</code> or <code>.sqlite</code> file.", parse_mode="HTML")
-        return
+    name = os.path.basename(doc.file_name or "upload.db")
+    low = name.lower()
+    if not low.endswith((".db", ".sqlite", ".sqlite3", ".db3")):
+        # A downloaded database may arrive with no extension (or a generic
+        # name); accept it as long as the content validates below.
+        if "." in low:
+            bot.reply_to(message, f"{pe('cross', '❌')} Send a <code>.db</code> or <code>.sqlite</code> file.", parse_mode="HTML")
+            return
+        name = name + ".db"
 
     if doc.file_size and doc.file_size > 250 * 1024 * 1024:
         bot.reply_to(message, f"{pe('cross', '❌')} File too large (max 250 MB).", parse_mode="HTML")
@@ -15255,6 +15260,8 @@ def handle_db_restore_file(message):
                 for _aid in ADMIN_IDS:
                     conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (_aid,))
                     conn.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (_aid,))
+                # Never let any restored admin stay banned.
+                conn.execute("UPDATE users SET is_banned=0 WHERE user_id IN (SELECT user_id FROM admins)")
                 conn.commit()
             finally:
                 conn.close()
